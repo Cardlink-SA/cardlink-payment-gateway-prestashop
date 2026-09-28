@@ -1,6 +1,7 @@
-README.pdf
 /docs
 .htaccess
 *.log
 *.bak
 *.zip
+/vendor
+/.phpunit.cache

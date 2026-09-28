@@ -9,10 +9,12 @@
 - License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
 ## Changelog
+- **1.3.2**
+  - Fix IRIS payments not creating a native PrestaShop payment record (`order_payment`) after capture, so paid IRIS orders now show correctly under "Payments" instead of "Payment (0)".
 - **1.3.1**
   - Fix bug with unique index on cardlink_order_id.
 - **1.3.0**
-  - Compatibility with version 9.x.
+  - Compatibility with version 9.x.  
 - **1.2.0**
   - Support for background confirmations.
   - Support secondary transactions (capture, refund, cancel) through VPOS XML API calls.
@@ -90,8 +92,10 @@ Once you have completed the requested tests and any changes to your website, you
 10. Translation ready for Greek & English languages.
 11. Support for IRIS payments.
 12. The IFRAME feature is not supported for IRIS payments.
-13. Background payment confirmation webhook for reliable order creation when the customer closes the browser before returning from the payment gateway.
-14. Secondary transaction support (capture, void, refund) directly from the order page in the administration panel.
+13. Support for direct Apple Pay payments (Worldline acquirer).
+14. Support for direct Google Pay payments (Worldline acquirer).
+15. Background payment confirmation webhook for reliable order creation when the customer closes the browser before returning from the payment gateway.
+16. Secondary transaction support (capture, void, refund) directly from the order page in the administration panel.
 
 
 
@@ -171,6 +175,38 @@ If you are unsure or unfamiliar with the actions described above, please ask a t
 ![image006](README-FILES/image006.png)
  
 
+## Apple Pay and Google Pay Direct Payments
+
+The module supports direct Apple Pay and Google Pay payments through the Worldline VPOS infrastructure. These payment methods bypass the standard redirect/IFRAME flow: the customer authorizes the payment entirely within the native device wallet UI and the module completes the transaction in the background via VPOS XML API calls.
+
+### Requirements
+
+- A Worldline acquirer account with Apple Pay / Google Pay enabled.
+- A dedicated Merchant ID and Shared Secret issued by Worldline for the respective wallet (separate from the card and IRIS credentials).
+- For Apple Pay: the merchant domain must be registered and verified with Apple. The module automatically serves Apple's required domain-association file at `/.well-known/apple-developer-merchantid-domain-association`.
+
+### Configuration
+
+Both wallet payment methods are configured under the **Apple Pay** / **Google Pay** sections in the module settings page (`Modules > Module Manager > Cardlink Checkout > Configure`):
+
+| Setting | Description |
+|---|---|
+| Enable | Turn the payment method on or off at checkout. |
+| Merchant ID | The merchant identifier issued by Worldline for this wallet. |
+| Shared Secret | HMAC shared secret for request signing. |
+| Transaction Environment | `production` or `sandbox`. |
+| 3DS UI Mode | How the 3D-Secure challenge is presented: `redirect` (full-page) or `iframe_modal` (overlay). |
+| MPI Private Key | Optional RSA private key for MPI v4.0 message signing. Leave blank to use HMAC v2.0. |
+
+### Payment Flow
+
+1. The customer selects Apple Pay or Google Pay at checkout and authorizes via their device wallet.
+2. The module calls the Worldline VPOS XML API (`walletSale`) with the encrypted token returned by the wallet.
+3. If the gateway returns `AUTHORIZED` or `CAPTURED`, the PrestaShop order is created immediately and the customer is redirected to the order confirmation page.
+4. If the gateway returns `PROCESSING`, a 3D-Secure challenge is required. The module redirects the customer to the MPI endpoint, and upon completion the result is processed by the `applepay3ds` / `googlepay3ds` controller to finalize the order.
+5. If the gateway returns a failure status the customer is returned to the checkout page with an error message.
+
+
 ## Background Confirmations
 
 Background confirmations allow the payment gateway to notify the store directly when a payment result is available, independently of the customer's browser session. This ensures that orders are created even when a customer closes the tab or loses connectivity before being redirected back from the payment gateway.
@@ -217,7 +253,7 @@ In the administration panel, open any order paid through Cardlink Checkout. The 
 ### Behavior Notes
 
 - All operations call the Cardlink / Worldline / Nexi VPOS XML API and the order state is updated in PrestaShop to reflect the result (`Payment accepted`, `Cancelled`, or `Refunded`).
-- The correct credentials (Merchant ID, Shared Secret, acquirer) are determined automatically from the payment method recorded on the original transaction (card, IRIS).
+- The correct credentials (Merchant ID, Shared Secret, acquirer) are determined automatically from the payment method recorded on the original transaction (card, IRIS, Apple Pay, Google Pay).
 - A successful capture creates a payment record and links it to the order invoice.
 - A successful full refund creates a credit slip in PrestaShop.
 - If the gateway voids a transaction instead of refunding it (because it has not yet settled), the order is marked as cancelled and the response message indicates that a void was performed.

@@ -259,8 +259,36 @@ class PaymentResponseProcessor
     }
 
     /**
+     * Payment method label stored on the order and its payment record, which
+     * is what the merchant sees in the Payment column of the orders list.
+     * IRIS gets a suffix of its own, the same way the wallets are marked
+     * "(Apple Pay)" and "(Google Pay)", so bank transfers stand apart from cards.
+     *
+     * @param array $responseData Payment gateway response data
+     * @param string $baseName Module display name
+     *
+     * @return string
+     */
+    public static function getPaymentMethodName($responseData, $baseName = 'Cardlink Checkout')
+    {
+        if (($responseData[ApiFields::PaymentMethod] ?? '') === 'IRIS') {
+            return $baseName . ' (IRIS)';
+        }
+
+        return $baseName;
+    }
+
+    /**
      * Handle payment record creation/update for captured (sale) transactions
      * Creates payment record with card details and links to invoice
+     *
+     * The order of operations matters here. PrestaShop's validateOrder() has
+     * already inserted a placeholder row in order_payment carrying no
+     * transaction id, and this method used to delete that row before inserting
+     * its own. Anything going wrong in between - and every failure in here is
+     * swallowed - left the order sitting in "Payment accepted" with no payment
+     * row at all. Our row is written first now, and the placeholders are only
+     * removed once there is something to replace them with.
      *
      * @param Order $order PrestaShop Order object
      * @param array $responseData Payment gateway response data
@@ -271,13 +299,19 @@ class PaymentResponseProcessor
      */
     public static function handleCapturedPaymentRecord($order, $responseData, $amount, $paymentMethodName = 'Cardlink Checkout')
     {
+        if (!\Validate::isLoadedObject($order)) {
+            \PrestaShopLogger::addLog('Cardlink: cannot record a captured payment, the order could not be loaded', 3);
+
+            return false;
+        }
+
         try {
             $cardNumber = 'n/a';
             $cardExpiration = 'n/a';
-            
+
             if (array_key_exists(ApiFields::ExtTokenPanEnd, $responseData)) {
                 $cardNumber = str_pad($responseData[ApiFields::ExtTokenPanEnd], 16, 'x', STR_PAD_LEFT);
-                
+
                 if (array_key_exists(ApiFields::ExtTokenExpiration, $responseData)) {
                     $date = \DateTime::createFromFormat('Ymd', $responseData[ApiFields::ExtTokenExpiration]);
                     if ($date !== false) {
@@ -286,22 +320,42 @@ class PaymentResponseProcessor
                 }
             }
 
-            // First, delete any auto-created payment records (those without transaction_id or with empty transaction_id)
-            // This prevents duplicates when validateOrder creates one automatically
-            \Db::getInstance()->delete(
-                'order_payment',
-                'order_reference = \'' . pSQL($order->reference) . '\' AND (transaction_id IS NULL OR transaction_id = \'\')'
-            );
+            // PrestaShop adds a row of its own, without a transaction id, when
+            // the order is created in a paid state. Note which rows those are,
+            // but leave them alone until our own record exists.
+            $placeholderIds = self::getPlaceholderPaymentIds($order);
 
-            // Check if a payment record with our transaction_id already exists
-            $transactionId = $responseData[ApiFields::TransactionId] ?? '';
+            // IRIS settles by bank transfer and returns no txId, only a
+            // paymentRef. The gateway order id is the last resort: an empty
+            // transaction id would make our row indistinguishable from the
+            // placeholders above, and a later call would delete it as one.
+            $transactionId = (string) ($responseData[ApiFields::TransactionId] ?? '');
+            if ($transactionId === '') {
+                $transactionId = (string) ($responseData[ApiFields::PaymentReferenceId] ?? '');
+            }
+            if ($transactionId === '') {
+                $transactionId = (string) ($responseData[ApiFields::OrderId] ?? '');
+            }
+
             $payMethod = $responseData[ApiFields::PaymentMethod] ?? $responseData['payMethod'] ?? 'card';
-            
-            $sql = 'SELECT id_order_payment FROM `' . _DB_PREFIX_ . 'order_payment` 
-                    WHERE `order_reference` = \'' . pSQL($order->reference) . '\' 
+
+            $amount = (float) $amount;
+            if ($amount <= 0) {
+                // OrderPayment treats a zero amount as a missing required field
+                // and refuses to save, which would leave the order with nothing.
+                \PrestaShopLogger::addLog(
+                    'Cardlink: captured payment for order #' . (int) $order->id . ' reported an amount of '
+                    . $amount . ', falling back to the order total',
+                    2
+                );
+                $amount = (float) $order->total_paid;
+            }
+
+            $sql = 'SELECT id_order_payment FROM `' . _DB_PREFIX_ . 'order_payment`
+                    WHERE `order_reference` = \'' . pSQL($order->reference) . '\'
                     AND `transaction_id` = \'' . pSQL($transactionId) . '\' LIMIT 1';
-            $existingPayment = \Db::getInstance()->getValue($sql);
-            
+            $existingPayment = (int) \Db::getInstance()->getValue($sql);
+
             if ($existingPayment) {
                 // Update existing payment record with card details
                 \Db::getInstance()->update(
@@ -311,13 +365,19 @@ class PaymentResponseProcessor
                         'card_expiration' => pSQL($cardExpiration),
                         'card_brand' => pSQL($payMethod)
                     ],
-                    'id_order_payment = ' . (int)$existingPayment
+                    'id_order_payment = ' . $existingPayment
                 );
+
+                $paymentId = $existingPayment;
             } else {
                 // Create new payment record with full details
                 $orderPayment = new \OrderPayment();
                 $orderPayment->order_reference = $order->reference;
-                $orderPayment->id_currency = (int)$order->id_currency;
+                $orderPayment->id_currency = (int) $order->id_currency;
+                // PrestaShop's own Order::addOrderPayment() always stores a rate.
+                // Leaving it unset writes a 0, which skews the paid totals that
+                // the order page derives from these rows.
+                $orderPayment->conversion_rate = 1;
                 $orderPayment->amount = $amount;
                 $orderPayment->payment_method = $paymentMethodName;
                 $orderPayment->transaction_id = $transactionId;
@@ -325,18 +385,29 @@ class PaymentResponseProcessor
                 $orderPayment->card_expiration = $cardExpiration;
                 $orderPayment->card_brand = $payMethod;
                 $orderPayment->date_add = date('Y-m-d H:i:s');
-                $orderPayment->save();
 
-                if ($orderPayment->id && $transactionId !== '') {
+                if (!$orderPayment->save() || !$orderPayment->id) {
+                    // The customer has paid. Say so loudly, and keep PrestaShop's
+                    // placeholder row - it is worth more than no row at all.
+                    \PrestaShopLogger::addLog(
+                        'Cardlink: could not create the payment record for order #' . (int) $order->id
+                        . ' (' . $payMethod . ', transaction ' . $transactionId . ', amount ' . $amount . ')',
+                        3
+                    );
+
+                    return false;
+                }
+
+                if ($transactionId !== '') {
                     // Deduplicate: if a concurrent request also inserted a record for this
                     // transaction, keep only the one with the lowest id and discard the rest.
-                    $minId = (int)\Db::getInstance()->getValue(
+                    $minId = (int) \Db::getInstance()->getValue(
                         'SELECT MIN(id_order_payment) FROM `' . _DB_PREFIX_ . 'order_payment`
                          WHERE `order_reference` = \'' . pSQL($order->reference) . '\'
                          AND `transaction_id` = \'' . pSQL($transactionId) . '\''
                     );
 
-                    if ($minId && $minId !== (int)$orderPayment->id) {
+                    if ($minId && $minId !== (int) $orderPayment->id) {
                         // A concurrent insert beat us; remove our duplicate.
                         $orderPayment->delete();
                         $orderPayment->id = $minId;
@@ -351,33 +422,118 @@ class PaymentResponseProcessor
                     }
                 }
 
-                // Link payment to invoice if one exists
-                if ($orderPayment->id) {
-                    $invoices = $order->getInvoicesCollection();
-                    if ($invoices && $invoices->count() > 0) {
-                        foreach ($invoices as $invoice) {
-                            // Check if link already exists
-                            $exists = \Db::getInstance()->getValue(
-                                'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'order_invoice_payment`
-                                 WHERE id_order_invoice = ' . (int)$invoice->id . '
-                                 AND id_order_payment = ' . (int)$orderPayment->id
-                            );
-                            if (!$exists) {
-                                \Db::getInstance()->insert('order_invoice_payment', [
-                                    'id_order_invoice' => (int)$invoice->id,
-                                    'id_order_payment' => (int)$orderPayment->id,
-                                    'id_order' => (int)$order->id
-                                ]);
-                            }
-                        }
-                    }
-                }
+                $paymentId = (int) $orderPayment->id;
             }
-            
+
+            // Link from both branches. An updated record can be missing its
+            // invoice link just as easily as a new one, and that link is the
+            // other half of what the merchant sees as "Payment (0)".
+            self::linkPaymentToInvoices($order, $paymentId);
+
+            // Our record is in place, so the placeholders can go now.
+            self::deletePlaceholderPayments($placeholderIds, $paymentId);
+
             return true;
-        } catch (\Exception $e) {
-            \PrestaShopLogger::addLog('Cardlink: Failed to handle captured payment record: ' . $e->getMessage(), 3);
+        } catch (\Throwable $e) {
+            // \Throwable rather than \Exception: a PHP Error raised in here used
+            // to escape this handler completely, after the rows it removed first.
+            \PrestaShopLogger::addLog(
+                'Cardlink: Failed to handle captured payment record for order #' . (int) $order->id
+                . ': ' . get_class($e) . ': ' . $e->getMessage(),
+                3
+            );
+
             return false;
+        }
+    }
+
+    /**
+     * Ids of the payment rows PrestaShop created by itself for this order.
+     * They carry no transaction id, which is what tells them apart from ours.
+     *
+     * @param Order $order PrestaShop Order object
+     *
+     * @return int[]
+     */
+    private static function getPlaceholderPaymentIds($order)
+    {
+        $rows = \Db::getInstance()->executeS(
+            'SELECT `id_order_payment` FROM `' . _DB_PREFIX_ . 'order_payment`
+             WHERE `order_reference` = \'' . pSQL($order->reference) . '\'
+             AND (`transaction_id` IS NULL OR `transaction_id` = \'\')'
+        );
+
+        $ids = [];
+
+        foreach ((array) $rows as $row) {
+            $ids[] = (int) $row['id_order_payment'];
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Remove PrestaShop's placeholder payment rows together with their invoice
+     * links, which would otherwise point at rows that no longer exist.
+     *
+     * @param int[] $placeholderIds Rows noted before the payment was recorded
+     * @param int $keepId Id of the record that replaces them
+     *
+     * @return void
+     */
+    private static function deletePlaceholderPayments($placeholderIds, $keepId)
+    {
+        $ids = array_diff(array_filter(array_map('intval', $placeholderIds)), [(int) $keepId]);
+
+        if (empty($ids)) {
+            return;
+        }
+
+        $idList = implode(',', $ids);
+
+        \Db::getInstance()->execute(
+            'DELETE FROM `' . _DB_PREFIX_ . 'order_invoice_payment` WHERE `id_order_payment` IN (' . $idList . ')'
+        );
+        \Db::getInstance()->execute(
+            'DELETE FROM `' . _DB_PREFIX_ . 'order_payment` WHERE `id_order_payment` IN (' . $idList . ')'
+        );
+    }
+
+    /**
+     * Attach a payment record to every invoice of the order, skipping links
+     * that are already there.
+     *
+     * @param Order $order PrestaShop Order object
+     * @param int $paymentId Id of the payment record to attach
+     *
+     * @return void
+     */
+    private static function linkPaymentToInvoices($order, $paymentId)
+    {
+        if (!$paymentId) {
+            return;
+        }
+
+        $invoices = $order->getInvoicesCollection();
+
+        if (!$invoices || $invoices->count() === 0) {
+            return;
+        }
+
+        foreach ($invoices as $invoice) {
+            $exists = \Db::getInstance()->getValue(
+                'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'order_invoice_payment`
+                 WHERE id_order_invoice = ' . (int) $invoice->id . '
+                 AND id_order_payment = ' . (int) $paymentId
+            );
+
+            if (!$exists) {
+                \Db::getInstance()->insert('order_invoice_payment', [
+                    'id_order_invoice' => (int) $invoice->id,
+                    'id_order_payment' => (int) $paymentId,
+                    'id_order' => (int) $order->id
+                ]);
+            }
         }
     }
 

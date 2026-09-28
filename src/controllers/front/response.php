@@ -72,6 +72,11 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
 
         $customer = new Customer($cart->id_customer);
 
+        $paymentMethodName = Cardlink_Checkout\PaymentResponseProcessor::getPaymentMethodName(
+            $responseData,
+            $this->module->displayName
+        );
+
         // If the response identifies the transaction as either AUTHORIZED or CAPTURED.
         if (
             $responseData[Cardlink_Checkout\ApiFields::Status] === Cardlink_Checkout\Constants::TRANSACTION_STATUS_AUTHORIZED
@@ -109,6 +114,26 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                         // Order already exists - skip to success redirect
                         $order_id = (int) $existingOrderId;
                         $order_details = new Order($order_id);
+
+                        // The background confirmation got here first and created
+                        // the order. If its own payment record did not survive,
+                        // this is the last chance to put one back: the webhook
+                        // will not try again once the order is in a final state,
+                        // and the merchant would be left with "Payment (0)" on a
+                        // paid order. Harmless when the record is already there.
+                        if ($isCaptured && $order_details->getOrderPaymentCollection()->count() === 0) {
+                            PrestaShopLogger::addLog(
+                                'Cardlink: order #' . $order_id . ' was created without a payment record, recreating it',
+                                2
+                            );
+
+                            Cardlink_Checkout\PaymentResponseProcessor::handleCapturedPaymentRecord(
+                                $order_details,
+                                $responseData,
+                                $total_amount,
+                                $paymentMethodName
+                            );
+                        }
                     } else {
                         // Don't pass transaction_id to validateOrder - it creates a payment record without card details
                         // We'll create/update the payment record ourselves with full card details
@@ -118,7 +143,7 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                             (int) $cart->id,
                             $orderState,
                             $total_amount,
-                            $this->module->displayName,
+                            $paymentMethodName,
                             null,
                             $extraVars,
                             (int) $cart->id_currency,
@@ -163,7 +188,7 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                                 $order_details,
                                 $responseData,
                                 $total_amount,
-                                $this->module->displayName
+                                $paymentMethodName
                             );
                         } else {
                             Cardlink_Checkout\PaymentResponseProcessor::handlePreAuthCleanup($order_details);

@@ -248,12 +248,17 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     // Get the total amount
                     $total_amount = $cart->getOrderTotal(true, Cart::BOTH);
 
+                    $paymentMethodName = Cardlink_Checkout\PaymentResponseProcessor::getPaymentMethodName(
+                        $responseData,
+                        $module->displayName
+                    );
+
                     // Create the order
                     $module->validateOrder(
                         (int) $cart->id,
                         $orderState,
                         $total_amount,
-                        $module->displayName,
+                        $paymentMethodName,
                         null,
                         [],
                         (int) $cart->id_currency,
@@ -277,18 +282,31 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     // Store Cardlink order ID
                     Cardlink_Checkout\PaymentResponseProcessor::storeCardlinkOrderId($id_order, $cardlinkOrderId);
 
-                    // Create transaction record
-                    CardlinkPaymentTransaction::createTransaction([
-                        'id_order' => $id_order,
-                        'cardlink_order_id' => $cardlinkOrderId,
-                        'cardlink_tx_id' => $responseData[Cardlink_Checkout\ApiFields::TransactionId] ?? null,
-                        'cardlink_pay_status' => $paymentStatus,
-                        'cardlink_pay_method' => $payMethod,
-                        'cardlink_pay_ref' => $responseData[Cardlink_Checkout\ApiFields::PaymentReferenceId] ?? null,
-                        'order_amount' => $total_amount,
-                        'currency' => Currency::getIsoCodeById((int) $cart->id_currency),
-                        'transaction_type' => $isCaptured ? 'sale' : 'authorize'
-                    ]);
+                    // Create transaction record. Our own bookkeeping must not be
+                    // able to abort the payment record below: cardlink_order_id
+                    // is unique, so a browser response that got here first makes
+                    // this throw, and the order would then be left paid with no
+                    // payment of its own. A retry cannot repair it either, since
+                    // the idempotency check above sees a finished order and stops.
+                    try {
+                        CardlinkPaymentTransaction::createTransaction([
+                            'id_order' => $id_order,
+                            'cardlink_order_id' => $cardlinkOrderId,
+                            'cardlink_tx_id' => $responseData[Cardlink_Checkout\ApiFields::TransactionId] ?? null,
+                            'cardlink_pay_status' => $paymentStatus,
+                            'cardlink_pay_method' => $payMethod,
+                            'cardlink_pay_ref' => $responseData[Cardlink_Checkout\ApiFields::PaymentReferenceId] ?? null,
+                            'order_amount' => $total_amount,
+                            'currency' => Currency::getIsoCodeById((int) $cart->id_currency),
+                            'transaction_type' => $isCaptured ? 'sale' : 'authorize'
+                        ]);
+                    } catch (\Exception $txEx) {
+                        PrestaShopLogger::addLog(
+                            'Cardlink: Failed to create transaction record for order #' . (int) $id_order
+                            . ': ' . $txEx->getMessage(),
+                            3
+                        );
+                    }
 
                     // Handle payment record and invoice based on transaction type
                     if ($isCaptured) {
@@ -296,7 +314,7 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                             $order,
                             $responseData,
                             $total_amount,
-                            $module->displayName
+                            $paymentMethodName
                         );
                     } else {
                         Cardlink_Checkout\PaymentResponseProcessor::handlePreAuthCleanup($order);
@@ -416,7 +434,7 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                             $order,
                             $responseData,
                             $orderAmount,
-                            'Cardlink Checkout'
+                            Cardlink_Checkout\PaymentResponseProcessor::getPaymentMethodName($responseData)
                         );
                     } else {
                         Cardlink_Checkout\PaymentResponseProcessor::handlePreAuthCleanup($order);
