@@ -48,6 +48,15 @@ class Cardlink_CheckoutGooglepaywalletModuleFrontController extends ModuleFrontC
      */
     public function postProcess()
     {
+        // This front controller stays routable even on builds where Google Pay is
+        // disabled (ENABLE_GOOGLEPAY is false on the 1.3.x line). Refuse before any
+        // work so a disabled or left-over wallet configuration (e.g. after a
+        // downgrade from a build that had it enabled) cannot be driven through the
+        // wallet/sale endpoint to create orders.
+        if (!GooglePayHelper::isEnabled()) {
+            $this->jsonResponse(['status' => 'fail', 'error' => 'Google Pay is not enabled'], 403);
+        }
+
         // Allow cross-origin requests from the VPOS Google Pay script
         header('Access-Control-Allow-Origin: *');
         header('Access-Control-Allow-Methods: POST, OPTIONS');

@@ -12,6 +12,26 @@ class Constants
 
     public const ENABLE_IRIS_PAYMENTS = true;
 
+    /*
+     * Self-update check. The module periodically asks a published GitHub
+     * repository for its latest *release* and shows a back-office notice when a
+     * newer version exists. It sends no shop data (only a generic User-Agent)
+     * and fails silently when offline.
+     *
+     * Tracks the published Cardlink PrestaShop gateway repository. To follow a
+     * different repository, change OWNER/REPO and UPDATE_RELEASES_PAGE together;
+     * the check reads GitHub Releases (with a tags fallback), so any public repo
+     * that publishes releases/tags works.
+     */
+    public const UPDATE_GITHUB_OWNER = 'Cardlink-SA';
+    public const UPDATE_GITHUB_REPO = 'cardlink-payment-gateway-prestashop';
+    public const UPDATE_RELEASES_PAGE = 'https://github.com/Cardlink-SA/cardlink-payment-gateway-prestashop/releases';
+    public const UPDATE_CHECK_INTERVAL = 43200; // seconds between remote checks (12h)
+    public const CONFIG_UPDATE_CHECK_ENABLED = 'CARDLINK_CHECKOUT_UPDATE_CHECK_ENABLED';
+    public const CONFIG_UPDATE_LAST_CHECK = 'CARDLINK_CHECKOUT_UPDATE_LAST_CHECK';
+    public const CONFIG_UPDATE_LATEST_VERSION = 'CARDLINK_CHECKOUT_UPDATE_LATEST_VERSION';
+    public const CONFIG_UPDATE_LATEST_URL = 'CARDLINK_CHECKOUT_UPDATE_LATEST_URL';
+
     public const CONFIG_TITLE = 'CARDLINK_CHECKOUT_CONFIG_TITLE';
     public const CONFIG_DESCRIPTION = 'CARDLINK_CHECKOUT_CONFIG_DESCRIPTION';
     public const CONFIG_ORDER_STATUS_CAPTURED = 'CARDLINK_CHECKOUT_ORDER_STATUS_CAPTURED';

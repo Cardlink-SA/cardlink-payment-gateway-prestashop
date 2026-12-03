@@ -46,9 +46,9 @@ class Cardlink_Checkout extends PaymentModule
     {
         $this->name = Cardlink_Checkout\Constants::MODULE_NAME;
         $this->tab = 'payments_gateways';
-        $this->version = '1.3.2';
+        $this->version = '1.3.4';
         $this->author = 'Cardlink S.A.';
-        $this->controllers = ['payment', 'validation', 'backgroundconfirmation', 'googlepayajax', 'googlepaywallet', 'googlepay3ds', 'applepayajax', 'applepaywallet', 'applepay3ds'];
+        $this->controllers = ['payment', 'validation', 'response', 'returnrelay', 'backgroundconfirmation', 'googlepayajax', 'googlepaywallet', 'googlepay3ds', 'applepayajax', 'applepaywallet', 'applepay3ds'];
         $this->currencies = true;
         $this->currencies_mode = 'checkbox';
         $this->bootstrap = true;
@@ -123,8 +123,8 @@ class Cardlink_Checkout extends PaymentModule
             $sql = 'SELECT `NON_UNIQUE` FROM INFORMATION_SCHEMA.STATISTICS
                     WHERE TABLE_SCHEMA = DATABASE()
                     AND TABLE_NAME = \'' . pSQL($tableName) . '\'
-                    AND INDEX_NAME = \'IDX_cardlink_order_id\'
-                    LIMIT 1';
+                    AND INDEX_NAME = \'IDX_cardlink_order_id\'';
+            // No LIMIT here: Db::getValue() appends its own LIMIT 1.
             $result = Db::getInstance()->getValue($sql);
 
             if ($result !== false && (int)$result === 0) {
@@ -149,6 +149,7 @@ class Cardlink_Checkout extends PaymentModule
         $mysqlVersion = Db::getInstance()->getVersion();
 
         return parent::install()
+            && Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_UPDATE_CHECK_ENABLED, '1')
             && $this->registerHook('paymentOptions')
             && $this->registerHook('displayPaymentReturn')
             && $this->registerHook('displayBackOfficeHeader')
@@ -249,6 +250,25 @@ class Cardlink_Checkout extends PaymentModule
      */
     public function uninstall()
     {
+        // Remove all of this module's configuration on uninstall, including
+        // sensitive wallet credentials (shared secrets and MPI private keys).
+        // PrestaShop does not purge a module's configuration automatically, which
+        // would otherwise leave those secrets at rest in the configuration table
+        // after the module is gone. The '\_' escapes the LIKE wildcard so only this
+        // module's own CARDLINK_CHECKOUT_ keys match.
+        try {
+            Db::getInstance()->execute(
+                'DELETE cl FROM `' . _DB_PREFIX_ . 'configuration_lang` cl
+                 INNER JOIN `' . _DB_PREFIX_ . 'configuration` c ON c.id_configuration = cl.id_configuration
+                 WHERE c.`name` LIKE \'CARDLINK\_CHECKOUT\_%\''
+            );
+            Db::getInstance()->execute(
+                'DELETE FROM `' . _DB_PREFIX_ . 'configuration` WHERE `name` LIKE \'CARDLINK\_CHECKOUT\_%\''
+            );
+        } catch (\Exception $e) {
+            PrestaShopLogger::addLog('Cardlink: failed to remove configuration on uninstall: ' . $e->getMessage(), 3);
+        }
+
         return parent::uninstall();
     }
 
@@ -374,6 +394,9 @@ class Cardlink_Checkout extends PaymentModule
         }
 
         $this->context->controller->addJS($this->_path . $adminCustomJsRelativePath . '?v=' . $adminCustomJsVersion, false);
+
+        // Surface a "new version available" notice on the dashboard / module pages.
+        $this->maybeShowUpdateNoticeInBackOffice();
     }
 
     /**
@@ -962,6 +985,16 @@ class Cardlink_Checkout extends PaymentModule
                 return;
             }
 
+            // From here on we are committed to a gateway operation (refund, or a
+            // same-day void). Mark the native refund as handled for this request
+            // *before* contacting the gateway. If the gateway call then throws, the
+            // companion actionObjectOrderSlipAddAfter hook must NOT retry: a retry
+            // would re-send the refund (a second gateway refund) and, because the
+            // failed slip is rolled back below, could fall back to an older,
+            // already-refunded slip and refund that amount again. One attempt per
+            // request; the merchant can retry by issuing a new credit slip.
+            self::$nativeRefundProcessedInRequest = true;
+
             // Get payment gateway configuration
             $payMethod = $transaction->cardlink_pay_method;
             if ($payMethod === 'IRIS') {
@@ -1029,7 +1062,7 @@ class Cardlink_Checkout extends PaymentModule
                     . ', Amount: ' . $capturedAmount . ' ' . $transaction->currency,
                     2
                 );
-                self::$nativeRefundProcessedInRequest = true;
+                // Already marked handled before the gateway call above.
                 $this->clearPersistedRefundOptionDecision();
                 return;
             }
@@ -1056,7 +1089,7 @@ class Cardlink_Checkout extends PaymentModule
                 $effectiveOperation === 'void' ? 2 : 1
             );
 
-            self::$nativeRefundProcessedInRequest = true;
+            // Already marked handled before the gateway call above.
             $this->clearPersistedRefundOptionDecision();
 
         } catch (Exception $e) {
@@ -1071,7 +1104,7 @@ class Cardlink_Checkout extends PaymentModule
                 $latestSlip = Db::getInstance()->getRow(
                     'SELECT id_order_slip FROM `' . _DB_PREFIX_ . 'order_slip`'
                     . ' WHERE id_order = ' . (int)$order->id
-                    . ' ORDER BY id_order_slip DESC LIMIT 1'
+                    . ' ORDER BY id_order_slip DESC'
                 );
                 if ($latestSlip) {
                     $resolvedSlipId = (int)$latestSlip['id_order_slip'];
@@ -1190,11 +1223,14 @@ class Cardlink_Checkout extends PaymentModule
      */
     private function resolveOrderSlipFromHookParams($params, $idOrder)
     {
+        // None of the queries below carry a LIMIT: Db::getRow() appends its
+        // own LIMIT 1, and with a second one the statement never runs.
+
         // PrestaShop versions may pass the slip as object under orderSlip.
         if (isset($params['orderSlip']) && is_object($params['orderSlip']) && isset($params['orderSlip']->id)) {
             $idOrderSlip = (int)$params['orderSlip']->id;
             if ($idOrderSlip > 0) {
-                $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'order_slip` WHERE id_order_slip = ' . $idOrderSlip . ' LIMIT 1';
+                $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'order_slip` WHERE id_order_slip = ' . $idOrderSlip;
                 $row = Db::getInstance()->getRow($sql);
                 if (!empty($row)) {
                     return $row;
@@ -1206,7 +1242,7 @@ class Cardlink_Checkout extends PaymentModule
         if (isset($params['id_order_slip'])) {
             $idOrderSlip = (int)$params['id_order_slip'];
             if ($idOrderSlip > 0) {
-                $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'order_slip` WHERE id_order_slip = ' . $idOrderSlip . ' LIMIT 1';
+                $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'order_slip` WHERE id_order_slip = ' . $idOrderSlip;
                 $row = Db::getInstance()->getRow($sql);
                 if (!empty($row)) {
                     return $row;
@@ -1216,8 +1252,8 @@ class Cardlink_Checkout extends PaymentModule
 
         // Legacy/fallback: use latest credit slip for the order.
         $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'order_slip` 
-                WHERE id_order = ' . (int)$idOrder . ' 
-                ORDER BY id_order_slip DESC LIMIT 1';
+                WHERE id_order = ' . (int)$idOrder . '
+                ORDER BY id_order_slip DESC';
 
         return Db::getInstance()->getRow($sql);
     }
@@ -1239,7 +1275,7 @@ class Cardlink_Checkout extends PaymentModule
         for ($i = 0; $i < $attempts; $i++) {
             $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'order_slip` '
                 . 'WHERE id_order = ' . (int)$idOrder . ' '
-                . 'ORDER BY id_order_slip DESC LIMIT 1';
+                . 'ORDER BY id_order_slip DESC'; // getRow() appends LIMIT 1
 
             $row = Db::getInstance()->getRow($sql);
             if (!empty($row)) {
@@ -1877,7 +1913,12 @@ class Cardlink_Checkout extends PaymentModule
 
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_BUSINESS_PARTNER, $businessPartner);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_MERCHANT_ID, $merchantId);
-            Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET, $sharedSecret);
+            // Only overwrite the stored secret when a new one was actually entered.
+            // The field is never pre-filled, so a blank value means "keep current"
+            // and a normal save must not wipe the existing secret.
+            if (is_string($sharedSecret) && $sharedSecret !== '') {
+                Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET, $sharedSecret);
+            }
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_TRANSACTION_ENVIRONMENT, $transactionEnvironment);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_PAYMENT_ACTION, $paymentAction);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_ACCEPT_INSTALLMENTS, $acceptInstallments);
@@ -1892,7 +1933,10 @@ class Cardlink_Checkout extends PaymentModule
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_DESCRIPTION, $iris_description);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_BUSINESS_PARTNER, $iris_businessPartner);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_MERCHANT_ID, $iris_merchantId);
-            Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET, $iris_sharedSecret);
+            // Blank means "keep current" (see the card secret above).
+            if (is_string($iris_sharedSecret) && $iris_sharedSecret !== '') {
+                Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET, $iris_sharedSecret);
+            }
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_TRANSACTION_ENVIRONMENT, $iris_transactionEnvironment);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_DISPLAY_LOGO, $iris_displayLogo);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_IRIS_CSS_URL, $iris_cssUrl);
@@ -1931,7 +1975,10 @@ class Cardlink_Checkout extends PaymentModule
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_DESCRIPTION, $googlepay_description);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_BUSINESS_PARTNER, $googlepay_businessPartner);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_MERCHANT_ID, $googlepay_merchantId);
-            Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_SHARED_SECRET, $googlepay_sharedSecret);
+            // Blank means "keep current" (see the card secret above).
+            if (is_string($googlepay_sharedSecret) && $googlepay_sharedSecret !== '') {
+                Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_SHARED_SECRET, $googlepay_sharedSecret);
+            }
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_TRANSACTION_ENVIRONMENT, $googlepay_transactionEnvironment);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_DISPLAY_LOGO, $googlepay_displayLogo);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_MPI_PRIVATE_KEY, $googlepay_mpiPrivateKey);
@@ -1942,7 +1989,10 @@ class Cardlink_Checkout extends PaymentModule
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_DESCRIPTION, $applepay_description);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_BUSINESS_PARTNER, $applepay_businessPartner);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_MERCHANT_ID, $applepay_merchantId);
-            Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_SHARED_SECRET, $applepay_sharedSecret);
+            // Blank means "keep current" (see the card secret above).
+            if (is_string($applepay_sharedSecret) && $applepay_sharedSecret !== '') {
+                Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_SHARED_SECRET, $applepay_sharedSecret);
+            }
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_TRANSACTION_ENVIRONMENT, $applepay_transactionEnvironment);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_DISPLAY_LOGO, $applepay_displayLogo);
             Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_MPI_PRIVATE_KEY, $applepay_mpiPrivateKey);
@@ -1957,8 +2007,297 @@ class Cardlink_Checkout extends PaymentModule
             $output = $this->displayConfirmation($this->l('Settings updated'));
         }
 
-        // display any message, then the form
-        return $output . $this->displayForm();
+        // Opening this page is the natural moment to refresh the self-update
+        // check (stale-gated); cardlink_check_update=1 forces an immediate one.
+        $this->refreshUpdateCache(Tools::isSubmit('cardlink_check_update'));
+
+        // display any update notice, then any message, then the form
+        return $this->renderUpdateNotice() . $output . $this->displayForm();
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Self-update check
+     *  Polls the module's published GitHub repository for a newer released
+     *  version and surfaces a back-office notice. Sends no shop data (only a
+     *  generic User-Agent) and swallows every network/parse failure so it can
+     *  never break the shop. Repoint via Constants::UPDATE_GITHUB_OWNER/REPO.
+     * ------------------------------------------------------------------ */
+
+    /**
+     * Enabled unless explicitly turned off (stored value '0'), so the check is
+     * on by default, including on shops upgraded from an earlier version.
+     *
+     * @return bool
+     */
+    protected function isUpdateCheckEnabled()
+    {
+        return (string) Configuration::get(Cardlink_Checkout\Constants::CONFIG_UPDATE_CHECK_ENABLED) !== '0';
+    }
+
+    /**
+     * Refresh the cached "latest version" from GitHub when the cache is stale
+     * (older than UPDATE_CHECK_INTERVAL) or when $force is true. The attempt
+     * time is recorded even on failure, so a flaky network is not re-polled on
+     * every admin page load. Never throws.
+     *
+     * @param bool $force
+     * @return void
+     */
+    public function refreshUpdateCache($force = false)
+    {
+        if (!$this->isUpdateCheckEnabled()) {
+            return;
+        }
+
+        $lastCheck = (int) Configuration::get(Cardlink_Checkout\Constants::CONFIG_UPDATE_LAST_CHECK);
+        $isStale = ($lastCheck <= 0)
+            || ((time() - $lastCheck) >= Cardlink_Checkout\Constants::UPDATE_CHECK_INTERVAL);
+
+        if (!$force && !$isStale) {
+            return;
+        }
+
+        try {
+            $fetched = $this->fetchLatestPublishedVersion();
+            if (is_array($fetched) && !empty($fetched['version'])) {
+                Configuration::updateValue(
+                    Cardlink_Checkout\Constants::CONFIG_UPDATE_LATEST_VERSION,
+                    $fetched['version']
+                );
+                Configuration::updateValue(
+                    Cardlink_Checkout\Constants::CONFIG_UPDATE_LATEST_URL,
+                    !empty($fetched['url']) ? $fetched['url'] : Cardlink_Checkout\Constants::UPDATE_RELEASES_PAGE
+                );
+            }
+        } catch (\Throwable $e) {
+            // Keep whatever is cached; an update notice must never be fatal.
+        }
+
+        Configuration::updateValue(Cardlink_Checkout\Constants::CONFIG_UPDATE_LAST_CHECK, time());
+    }
+
+    /**
+     * Cached update info only (no network). Null when nothing has been fetched.
+     *
+     * @return array|null ['available'=>bool,'current'=>string,'latest'=>string,'url'=>string]
+     */
+    public function getCachedUpdateInfo()
+    {
+        $latest = (string) Configuration::get(Cardlink_Checkout\Constants::CONFIG_UPDATE_LATEST_VERSION);
+        if ($latest === '') {
+            return null;
+        }
+
+        $current = (string) $this->version;
+        $url = (string) Configuration::get(Cardlink_Checkout\Constants::CONFIG_UPDATE_LATEST_URL);
+        // Only ever trust/surface an official HTTPS GitHub link.
+        if (strpos($url, 'https://github.com/') !== 0) {
+            $url = Cardlink_Checkout\Constants::UPDATE_RELEASES_PAGE;
+        }
+
+        return array(
+            'available' => version_compare($latest, $current, '>'),
+            'current' => $current,
+            'latest' => $latest,
+            'url' => $url,
+        );
+    }
+
+    /**
+     * Fetch the latest published version. Tries the GitHub Releases API first
+     * (the maintainers' chosen "latest"), then falls back to the raw config.xml
+     * on the default branch. Returns null on any failure.
+     *
+     * @return array|null ['version'=>string,'url'=>string]
+     */
+    protected function fetchLatestPublishedVersion()
+    {
+        $owner = Cardlink_Checkout\Constants::UPDATE_GITHUB_OWNER;
+        $repo = Cardlink_Checkout\Constants::UPDATE_GITHUB_REPO;
+
+        // 1) Releases API -> tag_name + html_url
+        $body = $this->httpGet(
+            'https://api.github.com/repos/' . $owner . '/' . $repo . '/releases/latest',
+            array('Accept: application/vnd.github+json')
+        );
+        if ($body !== null && $body !== '') {
+            $data = json_decode($body, true);
+            if (is_array($data) && !empty($data['tag_name'])) {
+                return array(
+                    'version' => ltrim((string) $data['tag_name'], 'vV'),
+                    'url' => !empty($data['html_url'])
+                        ? (string) $data['html_url']
+                        : Cardlink_Checkout\Constants::UPDATE_RELEASES_PAGE,
+                );
+            }
+        }
+
+        // 2) Fallback: highest semver tag (repo-agnostic; works when no release
+        //    is flagged "latest"). The tags endpoint is not guaranteed to be
+        //    ordered, so pick the maximum with version_compare.
+        $body = $this->httpGet(
+            'https://api.github.com/repos/' . $owner . '/' . $repo . '/tags',
+            array('Accept: application/vnd.github+json')
+        );
+        if ($body !== null && $body !== '') {
+            $tags = json_decode($body, true);
+            if (is_array($tags)) {
+                $best = null;
+                foreach ($tags as $tag) {
+                    if (empty($tag['name'])) {
+                        continue;
+                    }
+                    $candidate = ltrim((string) $tag['name'], 'vV');
+                    if (!preg_match('/^\d+(\.\d+)*$/', $candidate)) {
+                        continue; // ignore non-version tags
+                    }
+                    if ($best === null || version_compare($candidate, $best, '>')) {
+                        $best = $candidate;
+                    }
+                }
+                if ($best !== null) {
+                    return array(
+                        'version' => $best,
+                        'url' => Cardlink_Checkout\Constants::UPDATE_RELEASES_PAGE,
+                    );
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Minimal HTTPS GET: short timeout, TLS verification, a generic User-Agent
+     * (GitHub requires one) and no shop data. Returns the body on a 2xx, else
+     * null. cURL when available, otherwise a stream-context fallback.
+     *
+     * @param string $url
+     * @param array  $headers
+     * @return string|null
+     */
+    protected function httpGet($url, array $headers = array())
+    {
+        // Generic UA only - never leak the shop identity to an external host.
+        $userAgent = Cardlink_Checkout\Constants::MODULE_NAME . '/' . $this->version;
+
+        if (function_exists('curl_init')) {
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, $url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+            curl_setopt($ch, CURLOPT_MAXREDIRS, 3);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 6);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+            curl_setopt($ch, CURLOPT_USERAGENT, $userAgent);
+            if (!empty($headers)) {
+                curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+            }
+            $result = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if ($result !== false && $status >= 200 && $status < 300) {
+                return (string) $result;
+            }
+
+            return null;
+        }
+
+        // Fallback when cURL is unavailable.
+        $header = 'User-Agent: ' . $userAgent . "\r\n";
+        if (!empty($headers)) {
+            $header .= implode("\r\n", $headers) . "\r\n";
+        }
+        $context = stream_context_create(array(
+            'http' => array('method' => 'GET', 'timeout' => 6, 'header' => $header),
+            'ssl' => array('verify_peer' => true, 'verify_peer_name' => true),
+        ));
+        $body = @file_get_contents($url, false, $context);
+
+        return ($body === false) ? null : (string) $body;
+    }
+
+    /**
+     * HTML notice for the configuration page when a newer version exists.
+     *
+     * @return string
+     */
+    protected function renderUpdateNotice()
+    {
+        $info = $this->getCachedUpdateInfo();
+        if (!is_array($info) || empty($info['available'])) {
+            return '';
+        }
+
+        $latest = Tools::safeOutput($info['latest']);
+        $current = Tools::safeOutput($info['current']);
+        $url = Tools::safeOutput($info['url']);
+
+        return '<div class="alert alert-warning">'
+            . '<strong>' . $this->l('A new version of Cardlink Checkout is available.') . '</strong> '
+            . sprintf(
+                $this->l('Version %1$s has been published (you are running %2$s).'),
+                $latest,
+                $current
+            )
+            . ' <a href="' . $url . '" target="_blank" rel="noopener noreferrer">'
+            . $this->l('View the release on GitHub') . '</a>'
+            . '</div>';
+    }
+
+    /**
+     * On the dashboard and module-management pages, refresh the cached check
+     * (stale-gated) and add a back-office warning when an update is available.
+     * Fully guarded - an update notice must never break the back office.
+     *
+     * @return void
+     */
+    protected function maybeShowUpdateNoticeInBackOffice()
+    {
+        try {
+            if (!$this->isUpdateCheckEnabled()) {
+                return;
+            }
+
+            $controllerName = (string) Tools::getValue('controller');
+            $relevant = array(
+                'AdminDashboard',
+                'AdminModules',
+                'AdminModulesSf',
+                'AdminModulesManage',
+                'AdminModulesNotifications',
+                'AdminModulesUpdates',
+            );
+            if (!in_array($controllerName, $relevant, true)) {
+                return;
+            }
+
+            $this->refreshUpdateCache(false);
+            $info = $this->getCachedUpdateInfo();
+            if (!is_array($info) || empty($info['available'])) {
+                return;
+            }
+
+            if (!isset($this->context->controller)
+                || !isset($this->context->controller->warnings)
+                || !is_array($this->context->controller->warnings)) {
+                return;
+            }
+
+            $msg = sprintf(
+                $this->l('Cardlink Checkout %1$s is available (installed: %2$s). Download it from GitHub and upload it under Modules to upgrade.'),
+                $info['latest'],
+                $info['current']
+            );
+            if (!in_array($msg, $this->context->controller->warnings, true)) {
+                $this->context->controller->warnings[] = $msg;
+            }
+        } catch (\Throwable $e) {
+            // Swallow: the back office must render even if the check misbehaves.
+        }
     }
 
     /**
@@ -2129,14 +2468,14 @@ class Cardlink_Checkout extends PaymentModule
                         'required' => true,
                     ],
                     [
-                        'type' => 'text',
+                        'type' => 'password',
                         'name' => Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET,
                         'label' => $this->l('Shared Secret'),
-                        'desc' => $this->l('The shared secret code provided by Cardlink.'),
+                        'desc' => $this->l('The shared secret code provided by Cardlink. Leave blank to keep the current value.'),
                         'hint' => null,
                         'size' => 30,
                         'maxlength' => 30,
-                        'required' => true,
+                        'required' => false,
                     ],
                     [
                         'type' => 'select',
@@ -2362,14 +2701,14 @@ class Cardlink_Checkout extends PaymentModule
                     'required' => true,
                 ],
                 [
-                    'type' => 'text',
+                    'type' => 'password',
                     'name' => Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET,
                     'label' => $this->l('IRIS Shared Secret'),
-                    'desc' => $this->l('The shared secret code provided by Cardlink.'),
+                    'desc' => $this->l('The shared secret code provided by Cardlink. Leave blank to keep the current value.'),
                     'hint' => null,
                     'size' => 30,
                     'maxlength' => 30,
-                    'required' => true,
+                    'required' => false,
                 ],
                 [
                     'type' => 'select',
@@ -2506,14 +2845,14 @@ class Cardlink_Checkout extends PaymentModule
                     'required' => true,
                 ],
                 [
-                    'type' => 'text',
+                    'type' => 'password',
                     'name' => Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_SHARED_SECRET,
                     'label' => $this->l('Google Pay Shared Secret'),
-                    'desc' => $this->l('The shared secret code provided by Cardlink for Google Pay.'),
+                    'desc' => $this->l('The shared secret code provided by Cardlink for Google Pay. Leave blank to keep the current value.'),
                     'hint' => null,
                     'size' => 30,
                     'maxlength' => 30,
-                    'required' => true,
+                    'required' => false,
                 ],
                 [
                     'type' => 'select',
@@ -2649,13 +2988,13 @@ class Cardlink_Checkout extends PaymentModule
                     'required' => true,
                 ],
                 [
-                    'type' => 'text',
+                    'type' => 'password',
                     'name' => Cardlink_Checkout\Constants::CONFIG_APPLEPAY_SHARED_SECRET,
                     'label' => $this->l('Apple Pay Shared Secret'),
-                    'desc' => $this->l('The shared secret code provided by Cardlink for Apple Pay.'),
+                    'desc' => $this->l('The shared secret code provided by Cardlink for Apple Pay. Leave blank to keep the current value.'),
                     'size' => 30,
                     'maxlength' => 30,
-                    'required' => true,
+                    'required' => false,
                 ],
                 [
                     'type' => 'select',
@@ -2833,7 +3172,10 @@ class Cardlink_Checkout extends PaymentModule
 
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_BUSINESS_PARTNER] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_BUSINESS_PARTNER, null, null, null, Cardlink_Checkout\Constants::BUSINESS_PARTNER_CARDLINK);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_MERCHANT_ID] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_MERCHANT_ID, null, null, null, '');
-        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET, null, null, null, '');
+        // Never render the stored shared secret back into the page: an empty field
+        // means "keep the current value" (see the save handler). Only the fact that
+        // a secret is set is hinted, through the required/placeholder, never its value.
+        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET] = '';
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_TRANSACTION_ENVIRONMENT] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_TRANSACTION_ENVIRONMENT, null, null, null, Cardlink_Checkout\Constants::TRANSACTION_ENVIRONMENT_SANDBOX);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_PAYMENT_ACTION] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_PAYMENT_ACTION, null, null, null, Cardlink_Checkout\Constants::PAYMENT_ACTION_SALE);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_ACCEPT_INSTALLMENTS] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_ACCEPT_INSTALLMENTS, null, null, null, 'no');
@@ -2845,7 +3187,8 @@ class Cardlink_Checkout extends PaymentModule
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_ENABLE] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_ENABLE, null, null, null, '0');
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_BUSINESS_PARTNER] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_BUSINESS_PARTNER, null, null, null, Cardlink_Checkout\Constants::BUSINESS_PARTNER_NEXI);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_MERCHANT_ID] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_MERCHANT_ID, null, null, null, '');
-        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET, null, null, null, '');
+        // Never render the stored IRIS shared secret back into the page.
+        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET] = '';
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_TRANSACTION_ENVIRONMENT] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_TRANSACTION_ENVIRONMENT, null, null, null, Cardlink_Checkout\Constants::TRANSACTION_ENVIRONMENT_SANDBOX);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_DISPLAY_LOGO] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_DISPLAY_LOGO, null, null, null, '1');
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_IRIS_CSS_URL] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_CSS_URL, null, null, null, '');
@@ -2858,7 +3201,8 @@ class Cardlink_Checkout extends PaymentModule
         }
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_BUSINESS_PARTNER] = Cardlink_Checkout\Constants::BUSINESS_PARTNER_WORLDLINE;
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_MERCHANT_ID] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_MERCHANT_ID, null, null, null, '');
-        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_SHARED_SECRET] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_SHARED_SECRET, null, null, null, '');
+        // Never render the stored Google Pay shared secret back into the page.
+        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_SHARED_SECRET] = '';
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_TRANSACTION_ENVIRONMENT] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_TRANSACTION_ENVIRONMENT, null, null, null, Cardlink_Checkout\Constants::TRANSACTION_ENVIRONMENT_SANDBOX);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_DISPLAY_LOGO] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_DISPLAY_LOGO, null, null, null, '1');
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_MPI_PRIVATE_KEY] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_GOOGLEPAY_MPI_PRIVATE_KEY, null, null, null, '');
@@ -2871,7 +3215,8 @@ class Cardlink_Checkout extends PaymentModule
         }
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_BUSINESS_PARTNER] = Cardlink_Checkout\Constants::BUSINESS_PARTNER_WORLDLINE;
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_MERCHANT_ID] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_MERCHANT_ID, null, null, null, '');
-        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_SHARED_SECRET] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_SHARED_SECRET, null, null, null, '');
+        // Never render the stored Apple Pay shared secret back into the page.
+        $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_SHARED_SECRET] = '';
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_TRANSACTION_ENVIRONMENT] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_TRANSACTION_ENVIRONMENT, null, null, null, Cardlink_Checkout\Constants::TRANSACTION_ENVIRONMENT_SANDBOX);
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_DISPLAY_LOGO] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_DISPLAY_LOGO, null, null, null, '1');
         $helper->fields_value[Cardlink_Checkout\Constants::CONFIG_APPLEPAY_MPI_PRIVATE_KEY] = Configuration::get(Cardlink_Checkout\Constants::CONFIG_APPLEPAY_MPI_PRIVATE_KEY, null, null, null, '');

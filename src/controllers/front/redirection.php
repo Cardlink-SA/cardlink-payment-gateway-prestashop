@@ -17,8 +17,6 @@ class Cardlink_CheckoutRedirectionModuleFrontController extends ModuleFrontContr
 
     public function initContent()
     {
-        \Cardlink_Checkout\PaymentHelper::forceSessionCookieSameSiteNone();
-
         /**
          * Get current cart object from session
          */
@@ -63,6 +61,15 @@ class Cardlink_CheckoutRedirectionModuleFrontController extends ModuleFrontContr
             $businessPartner = Configuration::get(Constants::CONFIG_BUSINESS_PARTNER, null, null, null, Constants::BUSINESS_PARTNER_CARDLINK);
             $transactionEnvironment = Configuration::get(Constants::CONFIG_TRANSACTION_ENVIRONMENT, null, null, null, Constants::TRANSACTION_ENVIRONMENT_PRODUCTION);
             $useIframe = boolval(Configuration::get(Cardlink_Checkout\Constants::CONFIG_USE_IFRAME, null, null, null, '0'));
+        }
+
+        // The iframe flow returns to the response controller inside a third-party
+        // iframe context, where only a SameSite=None cookie is sent, so relax the
+        // cookie here before leaving for the gateway. The standard redirect flow
+        // returns through the same-origin relay instead and keeps the default
+        // (Lax) cookie.
+        if ($useIframe) {
+            \Cardlink_Checkout\PaymentHelper::forceSessionCookieSameSiteNone();
         }
 
         $this->context->smarty->assign([

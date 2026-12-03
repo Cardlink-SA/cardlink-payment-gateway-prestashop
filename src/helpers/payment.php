@@ -130,7 +130,7 @@ class PaymentHelper
      * 
      * @return string The URL of the checkout payment success page.
      */
-    private static function getTransactionReturnUrl($customer, $cart)
+    private static function getTransactionReturnUrl($customer, $cart, $payment_method = 'card')
     {
         $redirectParameters = [
             'key' => $customer->secure_key
@@ -138,7 +138,18 @@ class PaymentHelper
 
         $id_lang = $cart->id_lang;
 
-        $url = Context::getContext()->link->getModuleLink(Constants::MODULE_NAME, 'response', $redirectParameters, true, $id_lang);
+        // Return through the same-origin relay for the standard redirect flow, so
+        // the SameSite=Lax session cookie survives the gateway's cross-site POST
+        // (the relay forwards it to the response controller same-origin). Only the
+        // card iframe flow returns straight to the response controller, which
+        // relaxes SameSite for its third-party iframe context. IRIS never uses the
+        // iframe (see redirection controller), so it must use the relay too -
+        // otherwise its cross-site return would lose the session.
+        $useIframe = ($payment_method != 'IRIS')
+            && boolval(Configuration::get(Constants::CONFIG_USE_IFRAME, null, null, null, '0'));
+        $returnController = $useIframe ? 'response' : 'returnrelay';
+
+        $url = Context::getContext()->link->getModuleLink(Constants::MODULE_NAME, $returnController, $redirectParameters, true, $id_lang);
         return $url;
     }
 
@@ -202,7 +213,7 @@ class PaymentHelper
         // The Merchant ID
         $formData[ApiFields::MerchantId] = $merchantId;
 
-        $returnUrl = self::getTransactionReturnUrl($customer, $cart);
+        $returnUrl = self::getTransactionReturnUrl($customer, $cart, $payment_method);
 
         // Transaction success/failure return URLs
         $formData[ApiFields::ConfirmUrl] = $returnUrl;
@@ -266,6 +277,20 @@ class PaymentHelper
 
         if ($payment_method != 'IRIS') {
             // Installments information.
+            // Clamp the requested installment count to the maximum the merchant
+            // configured for this order amount. The checkout UI and the validation
+            // controller already limit the choice, but getFormDataForOrder is the
+            // single point every path funnels through, and a request posted straight
+            // to the redirection controller could otherwise ask for more
+            // installments than allowed - and it would be signed and sent as-is.
+            $installments = (int) $installments;
+            if ($installments > 1) {
+                $maxInstallments = (int) self::getMaxInstallments($total_amount);
+                if ($installments > $maxInstallments) {
+                    $installments = $maxInstallments;
+                }
+            }
+
             if ($acceptsInstallments && $installments > 1) {
                 $formData[ApiFields::ExtInstallmentoffset] = 0;
                 $formData[ApiFields::ExtInstallmentperiod] = $installments;
@@ -333,6 +358,19 @@ class PaymentHelper
      */
     public static function validateResponseData($formData, $sharedSecret)
     {
+        // Fail closed when no secret is configured. Without this, the digest is
+        // a hash of public fields alone and anyone can forge a valid response;
+        // a shop that never set up a given payment method (e.g. IRIS) leaves
+        // its secret empty, so this would otherwise accept forged messages.
+        if (!is_string($sharedSecret) || $sharedSecret === '') {
+            return false;
+        }
+
+        // A digest field must actually be present to compare against.
+        if (!array_key_exists(ApiFields::Digest, $formData) || !is_string($formData[ApiFields::Digest])) {
+            return false;
+        }
+
         $concatenatedData = '';
 
         foreach (ApiFields::TRANSACTION_RESPONSE_DIGEST_CALCULATION_FIELD_ORDER as $field) {
@@ -346,7 +384,8 @@ class PaymentHelper
         $concatenatedData .= $sharedSecret;
         $generatedDigest = self::GenerateDigest($concatenatedData);
 
-        return $formData[ApiFields::Digest] == $generatedDigest;
+        // Constant-time comparison so a response cannot be probed byte by byte.
+        return hash_equals($generatedDigest, $formData[ApiFields::Digest]);
     }
 
     /**
@@ -360,6 +399,17 @@ class PaymentHelper
      */
     public static function validateXlsBonusResponseData($formData, $sharedSecret)
     {
+        // Mirror validateResponseData: fail closed when no secret is configured
+        // and require the digest field to actually be present, so an Alpha Bonus
+        // response can never be accepted against an empty secret or a missing digest.
+        if (!is_string($sharedSecret) || $sharedSecret === '') {
+            return false;
+        }
+
+        if (!array_key_exists(ApiFields::XlsBonusDigest, $formData) || !is_string($formData[ApiFields::XlsBonusDigest])) {
+            return false;
+        }
+
         $concatenatedData = '';
 
         foreach (ApiFields::TRANSACTION_RESPONSE_XLSBONUS_DIGEST_CALCULATION_FIELD_ORDER as $field) {
@@ -371,9 +421,10 @@ class PaymentHelper
         }
 
         $concatenatedData .= $sharedSecret;
-        $generatedDigest = self::GenerateDigest($concatenatedData);
+        $generatedDigest = self::generateDigest($concatenatedData);
 
-        return $formData[ApiFields::XlsBonusDigest] == $generatedDigest;
+        // Constant-time comparison, like the primary response digest check.
+        return hash_equals($generatedDigest, $formData[ApiFields::XlsBonusDigest]);
     }
 
     /**

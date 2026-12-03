@@ -99,7 +99,15 @@ document.addEventListener('DOMContentLoaded', function () {
         var div = document.createElement('div');
         div.className = 'alert alert-' + alertClass + ' mb-3 cardlink-ajax-message';
         div.setAttribute('role', 'alert');
-        div.innerHTML = '<div class="alert-text"><p>' + message + '</p></div>';
+        // Build the message node with textContent rather than innerHTML: the text
+        // comes from the payment-action response (gateway/exception messages) and
+        // must not be able to inject markup or script into the back office.
+        var alertText = document.createElement('div');
+        alertText.className = 'alert-text';
+        var messageParagraph = document.createElement('p');
+        messageParagraph.textContent = message;
+        alertText.appendChild(messageParagraph);
+        div.appendChild(alertText);
         panel.insertBefore(div, panel.firstChild);
     }
 

@@ -406,7 +406,15 @@ class CardlinkXmlApi
         array $threeDSData,
         string $orderDesc = ''
     ): string {
-        $mid = $this->merchantId;
+        $mid = $this->xmlText($this->merchantId);
+        $orderId = $this->xmlText($orderId);
+        $amount = $this->xmlText($amount);
+        $currency = $this->xmlText($currency);
+        $orderDesc = $this->xmlText($orderDesc);
+        $payMethod = $this->xmlText($payMethod);
+        // preparedTxId is interpolated into a double-quoted XML attribute, so it
+        // must also have its quotes escaped.
+        $preparedTxId = $this->xmlAttr($preparedTxId);
 
         $enrollmentStatus     = htmlspecialchars($threeDSData['enrollmentStatus'] ?? '', ENT_XML1, 'UTF-8');
         $authenticationStatus = htmlspecialchars($threeDSData['authenticationStatus'] ?? '', ENT_XML1, 'UTF-8');
@@ -464,7 +472,11 @@ class CardlinkXmlApi
         string $validationUrl,
         string $orderDesc = ''
     ): string {
-        $mid = $this->merchantId;
+        $mid = $this->xmlText($this->merchantId);
+        $orderId = $this->xmlText($orderId);
+        $amount = $this->xmlText($amount);
+        $currency = $this->xmlText($currency);
+        $orderDesc = $this->xmlText($orderDesc);
         $escapedValidationUrl = htmlspecialchars($validationUrl, ENT_XML1, 'UTF-8');
 
         return "    <WalletRequest>\n" .
@@ -484,6 +496,40 @@ class CardlinkXmlApi
     }
 
     /**
+     * Escape a value for safe inclusion as XML element text content.
+     *
+     * Uses ENT_XML1 without quote escaping, matching how this class already
+     * escapes wallet/validationUrl/3DS fields and the VPOS canonicalizer used
+     * for the HMAC digest (escaping quotes would change the digest, and quotes
+     * are legal in element text anyway). This stops a crafted orderId, amount,
+     * currency or description from closing its element and injecting further
+     * XML into the signed request.
+     *
+     * @param mixed $value
+     * @return string
+     */
+    private function xmlText($value): string
+    {
+        return htmlspecialchars((string) $value, ENT_XML1, 'UTF-8');
+    }
+
+    /**
+     * Escape a value for use inside a double-quoted XML attribute.
+     *
+     * Unlike xmlText() this also escapes quotes (ENT_QUOTES), so a value cannot
+     * break out of the attribute. Legitimate values (ids, numbers) contain none
+     * of these characters, so the escaped form is identical and the HMAC digest
+     * is unchanged.
+     *
+     * @param mixed $value
+     * @return string
+     */
+    private function xmlAttr($value): string
+    {
+        return htmlspecialchars((string) $value, ENT_QUOTES | ENT_XML1, 'UTF-8');
+    }
+
+    /**
      * Build Capture request content.
      *
      * @param string $orderId
@@ -493,7 +539,9 @@ class CardlinkXmlApi
      */
     private function buildCaptureRequestContent(string $orderId, float $amount, string $currency): string
     {
-        $mid = $this->merchantId;
+        $mid = $this->xmlText($this->merchantId);
+        $orderId = $this->xmlText($orderId);
+        $currency = $this->xmlText($currency);
         $orderAmount = $this->formatAmount($amount);
         
         return "    <CaptureRequest>\n" .
@@ -518,7 +566,9 @@ class CardlinkXmlApi
      */
     private function buildRefundRequestContent(string $orderId, float $amount, string $currency): string
     {
-        $mid = $this->merchantId;
+        $mid = $this->xmlText($this->merchantId);
+        $orderId = $this->xmlText($orderId);
+        $currency = $this->xmlText($currency);
         $orderAmount = $this->formatAmount($amount);
         
         return "    <RefundRequest>\n" .
@@ -543,7 +593,9 @@ class CardlinkXmlApi
      */
     private function buildCancelRequestContent(string $orderId, float $amount, string $currency): string
     {
-        $mid = $this->merchantId;
+        $mid = $this->xmlText($this->merchantId);
+        $orderId = $this->xmlText($orderId);
+        $currency = $this->xmlText($currency);
         $orderAmount = $this->formatAmount($amount);
         
         return "    <CancelRequest>\n" .
@@ -566,8 +618,9 @@ class CardlinkXmlApi
      */
     private function buildStatusRequestContent(string $orderId): string
     {
-        $mid = $this->merchantId;
-        
+        $mid = $this->xmlText($this->merchantId);
+        $orderId = $this->xmlText($orderId);
+
         return "    <StatusRequest>\n" .
                "        <Authentication>\n" .
                "            <Mid>{$mid}</Mid>\n" .
@@ -597,15 +650,21 @@ class CardlinkXmlApi
         string $payMethod,
         string $orderDesc = ''
     ): string {
-        $mid = $this->merchantId;
+        $mid = $this->xmlText($this->merchantId);
+
+        // Determine the Attribute name from the raw (internal) payMethod value
+        // before escaping it for output.
+        $attrName = ($payMethod === 'applepay') ? 'applePaymentData' : 'googlePaymentData';
 
         // Escape only &, <, > for XML text content. Do NOT escape quotes —
         // they are legal in text content, and the VPOS canonicalizer does not
         // escape them either, so &quot; would cause an HMAC digest mismatch (M2).
         $escapedWalletData = htmlspecialchars($walletPaymentData, ENT_XML1, 'UTF-8');
-
-        // Determine the Attribute name based on wallet type
-        $attrName = ($payMethod === 'applepay') ? 'applePaymentData' : 'googlePaymentData';
+        $orderId = $this->xmlText($orderId);
+        $amount = $this->xmlText($amount);
+        $currency = $this->xmlText($currency);
+        $orderDesc = $this->xmlText($orderDesc);
+        $payMethod = $this->xmlText($payMethod);
 
         return "    <SaleRequest>\n" .
                "        <Authentication>\n" .
@@ -680,8 +739,9 @@ class CardlinkXmlApi
         $this->log($messageXml);
         $this->log('Canonicalized Message:');
         $this->log($canonicalized);
-        $this->log('Shared Secret (masked): ' . substr($this->sharedSecret, 0, 4) . '****');
-        
+        // The shared secret is never logged, not even a prefix: a few known bytes
+        // plus the logged message/digest pair would make the rest brute-forceable.
+
         $dataToHash = $canonicalized . $this->sharedSecret;
         $digest = base64_encode(hash('sha256', $dataToHash, true));
         
@@ -839,19 +899,33 @@ class CardlinkXmlApi
         }
 
         $previousErrorState = libxml_use_internal_errors(true);
-        
+
         $dom = new \DOMDocument();
-        $loaded = $dom->loadXML($responseBody);
+        // Defense-in-depth against XXE / entity-expansion on a tampered or MITM'd
+        // response: LIBXML_NONET blocks any network access during parsing, and we
+        // deliberately do NOT pass LIBXML_NOENT, so entities are never substituted.
+        $loaded = $dom->loadXML($responseBody, LIBXML_NONET);
 
         if (!$loaded) {
             $errors = libxml_get_errors();
             libxml_clear_errors();
             libxml_use_internal_errors($previousErrorState);
-            
+
             return new CardlinkXmlResponse(false, [
                 'error' => 'Failed to parse XML response',
                 'xml_errors' => array_map(function($e) { return $e->message; }, $errors),
                 'response_body' => $responseBody
+            ]);
+        }
+
+        // A legitimate gateway response never carries a DOCTYPE. Reject any that
+        // does outright, which closes off DTD-based XXE and billion-laughs attacks.
+        if ($dom->doctype !== null) {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previousErrorState);
+
+            return new CardlinkXmlResponse(false, [
+                'error' => 'XML response contains a DOCTYPE and was rejected',
             ]);
         }
 

@@ -279,6 +279,111 @@ class PaymentResponseProcessor
     }
 
     /**
+     * Acquire a short-lived advisory lock for a cart, so the browser return and
+     * the background confirmation (or two of either arriving at once) cannot
+     * both pass the "does an order exist" check and each create an order.
+     *
+     * MySQL releases the lock when this request's connection closes, so callers
+     * do not have to release it on every exit path. A caller that times out
+     * waiting should fall through to its own existence check rather than block.
+     *
+     * @param int $idCart Cart id
+     * @param int $timeout Seconds to wait for the lock
+     *
+     * @return bool True when the lock is held by this request
+     */
+    public static function acquireCartLock($idCart, $timeout = 10)
+    {
+        $got = \Db::getInstance()->getValue(
+            'SELECT GET_LOCK(\'' . pSQL(self::cartLockName($idCart)) . '\', ' . (int) $timeout . ')'
+        );
+
+        return (string) $got === '1';
+    }
+
+    /**
+     * Release a cart lock taken with acquireCartLock(). Optional: the lock is
+     * released anyway when the request's DB connection closes.
+     *
+     * @param int $idCart Cart id
+     *
+     * @return void
+     */
+    public static function releaseCartLock($idCart)
+    {
+        \Db::getInstance()->getValue(
+            'SELECT RELEASE_LOCK(\'' . pSQL(self::cartLockName($idCart)) . '\')'
+        );
+    }
+
+    /**
+     * Name of the advisory lock for a cart. Scoped by table prefix so two shops
+     * sharing a database server do not share locks.
+     *
+     * @param int $idCart Cart id
+     *
+     * @return string
+     */
+    private static function cartLockName($idCart)
+    {
+        return 'cardlink_order_' . _DB_PREFIX_ . (int) $idCart;
+    }
+
+    /**
+     * Check the amount and currency the gateway reports as paid against the
+     * cart the order is about to be created from, and decide what to book.
+     *
+     * The cart is read again when the confirmation arrives, which can be well
+     * after the payment started, and the customer can still change it while
+     * the gateway page is open. Booking the cart's current total as paid would
+     * then put a larger order in a paid state than the gateway charged. The
+     * signed response carries the amount that was actually paid.
+     *
+     * On a match the cart total and the given state come back unchanged. On a
+     * mismatch the order goes to the payment-error state at the amount that
+     * was actually paid, so the merchant sees what was charged and PrestaShop's
+     * own amount check in validateOrder() agrees with the state.
+     *
+     * @param Cart $cart Cart the order is created from
+     * @param mixed $paidAmount Amount the gateway reports as paid
+     * @param string $paidCurrency ISO 4217 code the gateway reports
+     * @param int $orderState State to use when the amounts match
+     * @param string $source Entry point, for the log
+     *
+     * @return array{amount: float, orderState: int, matches: bool}
+     */
+    public static function reconcilePaidAmount($cart, $paidAmount, $paidCurrency, $orderState, $source = '')
+    {
+        $cartTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+        $cartCurrency = strtoupper((string) \Currency::getIsoCodeById((int) $cart->id_currency));
+
+        $paid = is_numeric($paidAmount) ? (float) $paidAmount : null;
+        $currency = strtoupper(trim((string) $paidCurrency));
+
+        if ($paid !== null && abs($paid - $cartTotal) < 0.005 && $currency === $cartCurrency) {
+            return ['amount' => $cartTotal, 'orderState' => (int) $orderState, 'matches' => true];
+        }
+
+        \PrestaShopLogger::addLog(
+            'Cardlink' . ($source !== '' ? ' (' . $source . ')' : '') . ': the gateway reports '
+            . (is_scalar($paidAmount) ? (string) $paidAmount : 'no amount') . ' ' . $currency
+            . ' paid, but cart #' . (int) $cart->id . ' totals ' . $cartTotal . ' ' . $cartCurrency
+            . '. The order is created in the payment-error state for the amount paid.',
+            3,
+            null,
+            'Cart',
+            (int) $cart->id,
+            true
+        );
+
+        return [
+            'amount' => $paid !== null ? $paid : 0.0,
+            'orderState' => (int) Configuration::get('PS_OS_ERROR'),
+            'matches' => false,
+        ];
+    }
+
+    /**
      * Handle payment record creation/update for captured (sale) transactions
      * Creates payment record with card details and links to invoice
      *
@@ -351,9 +456,11 @@ class PaymentResponseProcessor
                 $amount = (float) $order->total_paid;
             }
 
+            // No LIMIT here: Db::getValue() appends its own LIMIT 1, and with a
+            // second one the statement is invalid and never runs.
             $sql = 'SELECT id_order_payment FROM `' . _DB_PREFIX_ . 'order_payment`
                     WHERE `order_reference` = \'' . pSQL($order->reference) . '\'
-                    AND `transaction_id` = \'' . pSQL($transactionId) . '\' LIMIT 1';
+                    AND `transaction_id` = \'' . pSQL($transactionId) . '\'';
             $existingPayment = (int) \Db::getInstance()->getValue($sql);
 
             if ($existingPayment) {

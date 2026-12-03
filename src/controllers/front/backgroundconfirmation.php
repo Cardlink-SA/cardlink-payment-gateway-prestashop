@@ -85,6 +85,20 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
             // Validate payment gateway response signature
             $payMethod = $responseData['payMethod'] ?? 'card';
             if ($payMethod === 'IRIS') {
+                // Only trust an IRIS response when IRIS is enabled. Otherwise its
+                // secret and merchant id are unset, and a forged "IRIS" message
+                // would be checked against empty values.
+                $irisEnabled = Cardlink_Checkout\Constants::ENABLE_IRIS_PAYMENTS
+                    && (bool) Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_ENABLE, null, null, null, '0');
+                if (!$irisEnabled) {
+                    http_response_code(403);
+                    echo json_encode([
+                        'success' => false,
+                        'status' => 'error',
+                        'message' => 'IRIS payments are not enabled'
+                    ]);
+                    exit;
+                }
                 $sharedSecret = Configuration::get(
                     Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET,
                     null,
@@ -116,8 +130,10 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                 );
             }
 
-            // Validate merchant ID
-            if (($responseData[Cardlink_Checkout\ApiFields::MerchantId] ?? '') !== $merchantId) {
+            // Validate merchant ID. Reject an unset merchant id outright, so a
+            // forged response cannot satisfy this by matching an empty value.
+            if (!is_string($merchantId) || $merchantId === ''
+                || ($responseData[Cardlink_Checkout\ApiFields::MerchantId] ?? '') !== $merchantId) {
                 http_response_code(403);
                 echo json_encode([
                     'success' => false,
@@ -157,6 +173,24 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                 ]);
                 exit;
             }
+
+            // Serialise with the browser return and any concurrent confirmation
+            // for this cart, so they cannot both pass the existence check below
+            // and each create an order. Re-read the order inside the lock; the
+            // one taken before it may be stale. On timeout, carry on with a
+            // logged warning rather than block the gateway's retry.
+            if (!Cardlink_Checkout\PaymentResponseProcessor::acquireCartLock($id_cart)) {
+                PrestaShopLogger::addLog(
+                    'Cardlink: timed out waiting for the order lock on cart #' . (int) $id_cart
+                    . '; proceeding without it',
+                    2
+                );
+            }
+
+            $orderFromCart = Order::getByCartId($id_cart);
+            $id_order = ($orderFromCart !== false && Validate::isLoadedObject($orderFromCart))
+                ? (int) $orderFromCart->id
+                : null;
 
             // Get the payment status
             $paymentStatus = $responseData[Cardlink_Checkout\ApiFields::Status] ?? '';
@@ -245,8 +279,18 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                         exit;
                     }
 
-                    // Get the total amount
-                    $total_amount = $cart->getOrderTotal(true, Cart::BOTH);
+                    // Book what the gateway charged, not whatever the cart holds
+                    // now: it can change while the gateway page is open. A
+                    // mismatch lands in the payment-error state.
+                    $paid = Cardlink_Checkout\PaymentResponseProcessor::reconcilePaidAmount(
+                        $cart,
+                        $responseData[Cardlink_Checkout\ApiFields::OrderAmount] ?? null,
+                        $responseData[Cardlink_Checkout\ApiFields::Currency] ?? '',
+                        $orderState,
+                        'background confirmation'
+                    );
+                    $total_amount = $paid['amount'];
+                    $orderState = $paid['orderState'];
 
                     $paymentMethodName = Cardlink_Checkout\PaymentResponseProcessor::getPaymentMethodName(
                         $responseData,
@@ -332,11 +376,18 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     exit;
 
                 } catch (Exception $e) {
+                    // Log the detail; do not reflect the exception text back to the
+                    // caller, which can be unauthenticated here.
+                    PrestaShopLogger::addLog(
+                        'Cardlink: background confirmation failed to create order for cart #' . (int) $id_cart
+                        . ': ' . $e->getMessage(),
+                        3
+                    );
                     http_response_code(500);
                     echo json_encode([
                         'success' => false,
                         'status' => 'error',
-                        'message' => 'Failed to create order: ' . $e->getMessage()
+                        'message' => 'Failed to create order'
                     ]);
                     exit;
                 }
@@ -352,6 +403,47 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     'order_status' => $paymentStatus
                 ]);
                 exit;
+            }
+
+            // An order already exists for this cart. Before touching it, make
+            // sure it is ours and belongs to this exact payment. The cart id
+            // comes from the attacker-controllable orderid, so an order placed
+            // on the same cart by another payment method (e.g. cash on delivery,
+            // bank wire) must not be flipped to paid by a Cardlink confirmation,
+            // and a confirmation for one gateway order must not land on a
+            // different one.
+            if ($id_order) {
+                $existingOrder = new Order($id_order);
+                $storedOrderId = Db::getInstance()->getValue(
+                    'SELECT cardlink_order_id FROM `' . _DB_PREFIX_ . 'orders` WHERE id_order = ' . (int) $id_order
+                );
+
+                $belongsToModule = Validate::isLoadedObject($existingOrder)
+                    && $existingOrder->module === 'cardlink_checkout';
+                $matchesPayment = ($storedOrderId !== false && (string) $storedOrderId !== ''
+                    && (string) $storedOrderId === (string) $cardlinkOrderId);
+
+                if (!$belongsToModule || !$matchesPayment) {
+                    PrestaShopLogger::addLog(
+                        'Cardlink: confirmation for gateway order ' . $cardlinkOrderId
+                        . ' does not match order #' . (int) $id_order . ' (module '
+                        . (Validate::isLoadedObject($existingOrder) ? $existingOrder->module : '?')
+                        . ', stored ' . var_export($storedOrderId, true) . '); ignored',
+                        2,
+                        null,
+                        'Order',
+                        (int) $id_order,
+                        true
+                    );
+
+                    http_response_code(200);
+                    echo json_encode([
+                        'success' => false,
+                        'status' => 'ignored',
+                        'message' => 'Confirmation does not match the order for this cart'
+                    ]);
+                    exit;
+                }
             }
 
             // Store transaction data for existing order
@@ -463,11 +555,18 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
             ]);
 
         } catch (\Throwable $e) {
+            // This catch wraps code that runs before the signature is validated, so
+            // the caller may be unauthenticated. Log the internal detail and return
+            // a generic message rather than reflecting the exception text.
+            PrestaShopLogger::addLog(
+                'Cardlink: background confirmation error: ' . get_class($e) . ': ' . $e->getMessage(),
+                3
+            );
             http_response_code(500);
             echo json_encode([
                 'success' => false,
                 'status' => 'error',
-                'message' => $e->getMessage()
+                'message' => 'Internal error'
             ]);
         }
 

@@ -34,6 +34,14 @@ class Cardlink_CheckoutGooglepayajaxModuleFrontController extends ModuleFrontCon
      */
     public function postProcess()
     {
+        // Refuse on builds where Google Pay is disabled (ENABLE_GOOGLEPAY is false
+        // on the 1.3.x line). Otherwise "wallet" can create orders and "signdata" is
+        // an MPI signing oracle over the merchant private key, both reachable with no
+        // enablement check.
+        if (!GooglePayHelper::isEnabled()) {
+            $this->jsonResponse(['error' => 'Google Pay is not enabled'], 403);
+        }
+
         $action = Tools::getValue('gpay_action', '');
 
         switch ($action) {

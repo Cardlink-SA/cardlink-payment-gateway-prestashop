@@ -12,6 +12,13 @@ class Cardlink_CheckoutApplepayajaxModuleFrontController extends ModuleFrontCont
 
     public function postProcess()
     {
+        // Refuse on builds where Apple Pay is disabled (ENABLE_APPLEPAY is false on
+        // the 1.3.x line). Otherwise the "signdata" action is an MPI signing oracle
+        // over the merchant private key, reachable with no enablement check.
+        if (!ApplePayHelper::isEnabled()) {
+            $this->jsonResponse(['error' => 'Apple Pay is not enabled'], 403);
+        }
+
         $action = Tools::getValue('apay_action', '');
 
         switch ($action) {

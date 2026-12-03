@@ -19,7 +19,13 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
 
     public function postProcess()
     {
-        \Cardlink_Checkout\PaymentHelper::forceSessionCookieSameSiteNone();
+        // When the return came through the same-origin relay (returnrelay), the
+        // Lax session cookie is already present on this request, so keep it. Only
+        // the direct cross-site return (iframe / MPI context) needs the cookie
+        // relaxed to SameSite=None.
+        if (!Tools::getValue('relay')) {
+            \Cardlink_Checkout\PaymentHelper::forceSessionCookieSameSiteNone();
+        }
 
         $success = false;
 
@@ -55,9 +61,30 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
         $payMethod = @$responseData['payMethod'];
 
         if ($payMethod == 'IRIS') {
+            // Only trust an IRIS response when IRIS is actually enabled. Otherwise
+            // its secret is unset and validateResponseData would be asked to check
+            // against an empty secret, which is how a card-only shop could be
+            // tricked into accepting a forged "IRIS" response.
+            $irisEnabled = Cardlink_Checkout\Constants::ENABLE_IRIS_PAYMENTS
+                && (bool) Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_ENABLE, null, null, null, '0');
+            if (!$irisEnabled) {
+                Tools::redirect(self::ERROR_REDIRECT_URI);
+            }
             $sharedSecret = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_SHARED_SECRET, null, null, null, '');
+            $merchantId = Configuration::get(Cardlink_Checkout\Constants::CONFIG_IRIS_MERCHANT_ID, null, null, null, '');
         } else {
             $sharedSecret = Configuration::get(Cardlink_Checkout\Constants::CONFIG_SHARED_SECRET, null, null, null, '');
+            $merchantId = Configuration::get(Cardlink_Checkout\Constants::CONFIG_MERCHANT_ID, null, null, null, '');
+        }
+
+        // The merchant id must match the configured one. Without this check the
+        // response digest is signed over mid and orderid joined with no
+        // separator, so digits can be shifted from mid into orderid to retarget
+        // a signed response at another cart. The background confirmation already
+        // checks this.
+        if (!is_string($merchantId) || $merchantId === ''
+            || ($responseData[Cardlink_Checkout\ApiFields::MerchantId] ?? '') !== $merchantId) {
+            Tools::redirect(self::ERROR_REDIRECT_URI);
         }
 
         // Verify that the response is coming from the payment gateway.
@@ -93,9 +120,6 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
 
             if ($isValidXlsBonusPaymentGatewayResponse == true) {
 
-                // Get the total amount including taxes, shipping, and discounts
-                $total_amount = $cart->getOrderTotal(true, Cart::BOTH);
-
                 if ($responseData[Cardlink_Checkout\ApiFields::Status] === Cardlink_Checkout\Constants::TRANSACTION_STATUS_AUTHORIZED) {
                     $orderState = (int) Configuration::get(Cardlink_Checkout\Constants::CONFIG_ORDER_STATUS_AUTHORIZED, null, null, null, Configuration::get('PS_CHECKOUT_STATE_AUTHORIZED'));
                 } else if ($responseData[Cardlink_Checkout\ApiFields::Status] === Cardlink_Checkout\Constants::TRANSACTION_STATUS_CAPTURED) {
@@ -104,10 +128,30 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                     Tools::redirect(self::ERROR_REDIRECT_URI);
                 }
 
+                // Book what the gateway charged, not whatever the cart holds
+                // now: it can change while the gateway page is open. This has
+                // to come after the state above, which it may override with
+                // the payment-error state.
+                $paid = Cardlink_Checkout\PaymentResponseProcessor::reconcilePaidAmount(
+                    $cart,
+                    $responseData[Cardlink_Checkout\ApiFields::OrderAmount] ?? null,
+                    $responseData[Cardlink_Checkout\ApiFields::Currency] ?? '',
+                    $orderState,
+                    'browser return'
+                );
+                $total_amount = $paid['amount'];
+                $orderState = $paid['orderState'];
+
                 try {
                     // Determine if this is a captured (sale) or pre-authorized transaction
                     $isCaptured = ($responseData[Cardlink_Checkout\ApiFields::Status] === Cardlink_Checkout\Constants::TRANSACTION_STATUS_CAPTURED);
-                    
+
+                    // Serialise with the background confirmation (and any other
+                    // concurrent return) for this cart, so they cannot both pass
+                    // the existence check and each create an order. The lock is
+                    // released when this request's DB connection closes.
+                    Cardlink_Checkout\PaymentResponseProcessor::acquireCartLock((int) $cart->id);
+
                     // Check if order was already created by backgroundconfirmation webhook
                     $existingOrderId = Order::getIdByCartId((int) $cart->id);
                     if ($existingOrderId) {
@@ -198,7 +242,14 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
 
 
                 } catch (\Exception $ex) {
-                    Tools::redirect(__PS_BASE_URI__ . 'index.php?controller=cart&message=' . $ex->getMessage());
+                    // Log the internal error; do not reflect the exception text back
+                    // in the redirect URL where it would be shown to the customer.
+                    PrestaShopLogger::addLog(
+                        'Cardlink: order creation failed on browser return for cart #' . (int) $cart->id
+                        . ': ' . $ex->getMessage(),
+                        3
+                    );
+                    Tools::redirect(self::ERROR_REDIRECT_URI);
                 }
 
 

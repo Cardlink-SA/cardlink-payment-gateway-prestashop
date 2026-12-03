@@ -13,6 +13,14 @@ class Cardlink_CheckoutApplepay3dsModuleFrontController extends ModuleFrontContr
 
     public function postProcess()
     {
+        // Refuse on builds where Apple Pay is disabled (ENABLE_APPLEPAY is false on
+        // the 1.3.x line) so this 3DS callback cannot be used to finalise a wallet
+        // transaction when the payment method is not actually offered.
+        if (!ApplePayHelper::isEnabled()) {
+            http_response_code(403);
+            exit;
+        }
+
         \Cardlink_Checkout\PaymentHelper::forceSessionCookieSameSiteNone();
 
         $xid = '';

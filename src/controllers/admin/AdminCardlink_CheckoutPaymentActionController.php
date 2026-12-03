@@ -17,9 +17,61 @@ class AdminCardlink_CheckoutPaymentActionController extends ModuleAdminControlle
         $this->bootstrap = true;
     }
 
+    /**
+     * Whether the current back-office employee may perform an order payment
+     * action (capture/void/refund). These actions mutate an order and move
+     * money, so they are gated on the same permission PrestaShop uses for every
+     * other order mutation: edit access on the AdminOrders tab. SuperAdmin always
+     * passes. Reusing the Orders-edit right means merchants configure nothing new.
+     *
+     * @return bool
+     */
+    private function employeeCanEditOrders()
+    {
+        if (!isset($this->context->employee) || !Validate::isLoadedObject($this->context->employee)) {
+            return false;
+        }
+
+        if ($this->context->employee->isSuperAdmin()) {
+            return true;
+        }
+
+        $id_orders_tab = (int) Tab::getIdFromClassName('AdminOrders');
+        if ($id_orders_tab <= 0) {
+            // Orders tab missing (should never happen): fail closed.
+            return false;
+        }
+
+        $access = Profile::getProfileAccess((int) $this->context->employee->id_profile, $id_orders_tab);
+
+        return is_array($access) && !empty($access['edit']);
+    }
+
     public function postProcess()
     {
         if (!Tools::isSubmit('cardlink_payment_action')) {
+            return;
+        }
+
+        // Capture / void / refund move money on an order, so they require the same
+        // privilege PrestaShop demands for any other order mutation: edit access on
+        // the Orders tab. The hidden module tab and the admin token only prove the
+        // request came from a logged-in employee's own session (anti-CSRF); they do
+        // NOT prove the employee is allowed to perform the action. Without this gate
+        // a low-privilege back-office profile could capture/void/refund.
+        if (!$this->employeeCanEditOrders()) {
+            PrestaShopLogger::addLog(
+                'Cardlink: employee #' . (int) (isset($this->context->employee->id) ? $this->context->employee->id : 0)
+                . ' attempted payment action "' . Tools::getValue('action')
+                . '" on order #' . (int) Tools::getValue('id_order')
+                . ' without Orders-edit permission',
+                2
+            );
+            $this->redirectToOrder(
+                (int) Tools::getValue('id_order'),
+                'error',
+                $this->l('You do not have permission to perform this action.')
+            );
             return;
         }
 

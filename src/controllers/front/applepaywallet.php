@@ -13,6 +13,15 @@ class Cardlink_CheckoutApplepaywalletModuleFrontController extends ModuleFrontCo
 
     public function postProcess()
     {
+        // This front controller stays routable even on builds where Apple Pay is
+        // disabled (ENABLE_APPLEPAY is false on the 1.3.x line). Refuse before any
+        // work so a disabled or left-over wallet configuration (e.g. after a
+        // downgrade from a build that had it enabled) cannot be driven through the
+        // wallet/sale endpoint to create orders.
+        if (!ApplePayHelper::isEnabled()) {
+            $this->jsonResponse(['error' => 'Apple Pay is not enabled'], 403);
+        }
+
         header('Access-Control-Allow-Origin: *');
         header('Access-Control-Allow-Methods: POST, OPTIONS');
         header('Access-Control-Allow-Headers: Content-Type');

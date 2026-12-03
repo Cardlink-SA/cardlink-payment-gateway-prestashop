@@ -9,6 +9,10 @@
 - License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
 ## Changelog
+- **1.3.4**
+  - Security hardening.
+  - Keep the store session cookie at its default SameSite=Lax by returning from the payment gateway through a same-origin relay, instead of relaxing the cookie to SameSite=None. The iframe checkout flow is unchanged.
+  - Add an automatic update check that notifies store administrators in
 - **1.3.2**
   - Fix IRIS payments not creating a native PrestaShop payment record (`order_payment`) after capture, so paid IRIS orders now show correctly under "Payments" instead of "Payment (0)".
 - **1.3.1**

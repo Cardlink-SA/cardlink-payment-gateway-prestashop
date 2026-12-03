@@ -39,6 +39,14 @@ class Cardlink_CheckoutGooglepay3dsModuleFrontController extends ModuleFrontCont
      */
     public function postProcess()
     {
+        // Refuse on builds where Google Pay is disabled (ENABLE_GOOGLEPAY is false on
+        // the 1.3.x line) so this 3DS callback cannot be used to finalise a wallet
+        // transaction when the payment method is not actually offered.
+        if (!GooglePayHelper::isEnabled()) {
+            http_response_code(403);
+            exit;
+        }
+
         // Force SameSite=None for session cookie to handle cross-domain MPI redirects
         \Cardlink_Checkout\PaymentHelper::forceSessionCookieSameSiteNone();
 
