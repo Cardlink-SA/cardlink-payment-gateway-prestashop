@@ -273,6 +273,11 @@ class AdminCardlink_CheckoutPaymentActionController extends ModuleAdminControlle
                 $orderPayment = new OrderPayment();
                 $orderPayment->order_reference = $order->reference;
                 $orderPayment->id_currency = (int)$order->id_currency;
+                // Without a rate the row is stored with 0, and the Stats
+                // module's SUM(amount / conversion_rate) turns it into NULL.
+                $orderPayment->conversion_rate = (float) $order->conversion_rate > 0
+                    ? (float) $order->conversion_rate
+                    : 1;
                 $orderPayment->amount = $requestedAmount;
                 $orderPayment->payment_method = 'Cardlink Checkout';
                 $orderPayment->transaction_id = $captureTransactionId;

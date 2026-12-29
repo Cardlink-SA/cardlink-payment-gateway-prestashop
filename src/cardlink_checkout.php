@@ -46,7 +46,7 @@ class Cardlink_Checkout extends PaymentModule
     {
         $this->name = Cardlink_Checkout\Constants::MODULE_NAME;
         $this->tab = 'payments_gateways';
-        $this->version = '1.3.4';
+        $this->version = '1.3.5';
         $this->author = 'Cardlink S.A.';
         $this->controllers = ['payment', 'validation', 'response', 'returnrelay', 'backgroundconfirmation', 'googlepayajax', 'googlepaywallet', 'googlepay3ds', 'applepayajax', 'applepaywallet', 'applepay3ds'];
         $this->currencies = true;

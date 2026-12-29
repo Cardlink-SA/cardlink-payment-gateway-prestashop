@@ -481,10 +481,13 @@ class PaymentResponseProcessor
                 $orderPayment = new \OrderPayment();
                 $orderPayment->order_reference = $order->reference;
                 $orderPayment->id_currency = (int) $order->id_currency;
-                // PrestaShop's own Order::addOrderPayment() always stores a rate.
-                // Leaving it unset writes a 0, which skews the paid totals that
-                // the order page derives from these rows.
-                $orderPayment->conversion_rate = 1;
+                // Leaving the rate unset writes a 0, which skews the paid totals
+                // the order page derives from these rows and makes the Stats
+                // module's SUM(amount / conversion_rate) NULL. Use the order's
+                // own rate so orders in a non-default currency convert correctly.
+                $orderPayment->conversion_rate = (float) $order->conversion_rate > 0
+                    ? (float) $order->conversion_rate
+                    : 1;
                 $orderPayment->amount = $amount;
                 $orderPayment->payment_method = $paymentMethodName;
                 $orderPayment->transaction_id = $transactionId;
