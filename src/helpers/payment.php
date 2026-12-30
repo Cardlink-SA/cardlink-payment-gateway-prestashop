@@ -29,6 +29,10 @@ require_once(dirname(__FILE__) . '/../apifields.php');
  */
 class PaymentHelper
 {
+    /**
+     * Order ids this module sends to the gateway: "{id_cart}x{His}".
+     */
+    const RESPONSE_ORDER_ID_PATTERN = '/^[1-9]\d*x\d{6}$/D';
 
     public static function getPaidOrderStatuses()
     {
@@ -371,6 +375,11 @@ class PaymentHelper
             return false;
         }
 
+        // The digest does not cover where one field ends and the next begins.
+        if (!self::hasExpectedResponseFormat($formData)) {
+            return false;
+        }
+
         $concatenatedData = '';
 
         foreach (ApiFields::TRANSACTION_RESPONSE_DIGEST_CALCULATION_FIELD_ORDER as $field) {
@@ -386,6 +395,48 @@ class PaymentHelper
 
         // Constant-time comparison so a response cannot be probed byte by byte.
         return hash_equals($generatedDigest, $formData[ApiFields::Digest]);
+    }
+
+    /**
+     * Check that the fields of a payment result look the way the gateway sends
+     * them.
+     *
+     * The digest is taken over the field values joined without separators, and
+     * requests are signed the same way with the same secret. Only the format of
+     * the fields tells where each value ends, so it has to be checked strictly.
+     * Do not relax the version and order id checks: in a request, the merchant
+     * id is followed by a language code or the device category "0", neither of
+     * which can start an order id accepted here.
+     *
+     * @param array $formData The payment gateway response data.
+     *
+     * @return bool
+     */
+    private static function hasExpectedResponseFormat($formData)
+    {
+        foreach (ApiFields::TRANSACTION_RESPONSE_DIGEST_CALCULATION_FIELD_ORDER as $field) {
+            if (array_key_exists($field, $formData) && !is_scalar($formData[$field])) {
+                return false;
+            }
+        }
+
+        // The gateway echoes the version of the request, which is always 2.
+        if (array_key_exists(ApiFields::Version, $formData) && (string) $formData[ApiFields::Version] !== '2') {
+            return false;
+        }
+
+        if ((string) ($formData[ApiFields::MerchantId] ?? '') === ''
+            || !preg_match(self::RESPONSE_ORDER_ID_PATTERN, (string) ($formData[ApiFields::OrderId] ?? ''))
+            || !preg_match('/^[A-Z_]+$/D', (string) ($formData[ApiFields::Status] ?? ''))) {
+            return false;
+        }
+
+        // Refused and canceled results may leave these empty.
+        $amount = (string) ($formData[ApiFields::OrderAmount] ?? '');
+        $currency = (string) ($formData[ApiFields::Currency] ?? '');
+
+        return ($amount === '' || preg_match('/^\d+(\.\d+)?$/D', $amount))
+            && ($currency === '' || preg_match('/^[A-Z]{3}$/D', $currency));
     }
 
     /**

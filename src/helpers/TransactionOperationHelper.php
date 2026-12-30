@@ -55,6 +55,7 @@ class TransactionOperationHelper
      * @param string $shared_secret Shared secret
      * @param string $business_partner Business partner (cardlink, nexi, worldline)
      * @param string $environment Transaction environment
+     * @param int|null $timeout Seconds to wait for the gateway, or null for the client's default
      *
      * @return array|null Response array or null on failure
      */
@@ -63,9 +64,13 @@ class TransactionOperationHelper
         $merchant_id,
         $shared_secret,
         $business_partner,
-        $environment
+        $environment,
+        $timeout = null
     ) {
         $api = self::createApiClient($merchant_id, $shared_secret, $business_partner, $environment);
+        if ($timeout !== null) {
+            $api->setTimeout((int) $timeout);
+        }
         $response = $api->status($cardlink_order_id);
 
         return self::convertApiResponseToArray($response);

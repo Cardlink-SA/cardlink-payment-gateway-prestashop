@@ -140,7 +140,20 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                     'browser return'
                 );
                 $total_amount = $paid['amount'];
+                $confirmedOrderState = $orderState;
                 $orderState = $paid['orderState'];
+
+                // Ask the gateway itself before treating the order as paid.
+                // Done before taking the cart lock, so that a slow gateway does
+                // not hold up the background confirmation.
+                $isConfirmed = Cardlink_Checkout\PaymentVerifier::isConfirmedByGateway(
+                    $responseData,
+                    $merchantId,
+                    $sharedSecret
+                );
+                if (!$isConfirmed && $paid['matches']) {
+                    $orderState = Cardlink_Checkout\PaymentVerifier::getUnverifiedOrderStateId();
+                }
 
                 try {
                     // Determine if this is a captured (sale) or pre-authorized transaction
@@ -159,13 +172,49 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                         $order_id = (int) $existingOrderId;
                         $order_details = new Order($order_id);
 
+                        // The cart may have been ordered with another payment
+                        // method. That order is not ours to touch.
+                        if ($order_details->module !== $this->module->name) {
+                            PrestaShopLogger::addLog(
+                                'Cardlink: payment ' . $responseData[Cardlink_Checkout\ApiFields::OrderId]
+                                . ' is for a cart already ordered with ' . $order_details->module
+                                . ' (order #' . $order_id . '); the order was not changed',
+                                3
+                            );
+                            Tools::redirect(self::ERROR_REDIRECT_URI);
+                        }
+
+                        $isSamePayment = Cardlink_Checkout\PaymentVerifier::orderBelongsToPayment(
+                            $order_details,
+                            $responseData[Cardlink_Checkout\ApiFields::OrderId]
+                        );
+                        if (!$isSamePayment) {
+                            PrestaShopLogger::addLog(
+                                'Cardlink: order #' . $order_id . ' already belongs to another payment than '
+                                . $responseData[Cardlink_Checkout\ApiFields::OrderId]
+                                . '. Check for a double payment; the order was not changed',
+                                3
+                            );
+                        } elseif ($isConfirmed) {
+                            // Only acts on an order still waiting for this.
+                            Cardlink_Checkout\PaymentVerifier::settleConfirmedOrder(
+                                $order_details,
+                                $responseData,
+                                $confirmedOrderState,
+                                $paymentMethodName
+                            );
+                            $order_details = new Order($order_id);
+                        }
+
                         // The background confirmation got here first and created
                         // the order. If its own payment record did not survive,
                         // this is the last chance to put one back: the webhook
                         // will not try again once the order is in a final state,
                         // and the merchant would be left with "Payment (0)" on a
                         // paid order. Harmless when the record is already there.
-                        if ($isCaptured && $order_details->getOrderPaymentCollection()->count() === 0) {
+                        if ($isCaptured && $isConfirmed && $isSamePayment
+                            && !Cardlink_Checkout\PaymentVerifier::isAwaitingConfirmation($order_details)
+                            && $order_details->getOrderPaymentCollection()->count() === 0) {
                             PrestaShopLogger::addLog(
                                 'Cardlink: order #' . $order_id . ' was created without a payment record, recreating it',
                                 2
@@ -212,7 +261,9 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                                 'id_order' => $order_id,
                                 'cardlink_order_id' => $cardlink_order_id,
                                 'cardlink_tx_id' => $responseData[Cardlink_Checkout\ApiFields::TransactionId] ?? null,
-                                'cardlink_pay_status' => $responseData[Cardlink_Checkout\ApiFields::Status],
+                                'cardlink_pay_status' => $isConfirmed
+                                    ? $responseData[Cardlink_Checkout\ApiFields::Status]
+                                    : Cardlink_Checkout\Constants::TRANSACTION_STATUS_UNVERIFIED,
                                 'cardlink_pay_method' => $responseData[Cardlink_Checkout\ApiFields::PaymentMethod] ?? $payMethod,
                                 'cardlink_pay_ref' => $responseData[Cardlink_Checkout\ApiFields::PaymentReferenceId] ?? null,
                                 'order_amount' => $total_amount,
@@ -227,14 +278,15 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
                         // For captured (sale) transactions, create/update payment record with card details
                         // For pre-authorized transactions, delete any auto-created payment record and invoice
                         // Payment record will be created upon capture for pre-auth
-                        if ($isCaptured) {
+                        // Nothing is recorded as paid until the gateway confirms it.
+                        if ($isCaptured && $isConfirmed) {
                             Cardlink_Checkout\PaymentResponseProcessor::handleCapturedPaymentRecord(
                                 $order_details,
                                 $responseData,
                                 $total_amount,
                                 $paymentMethodName
                             );
-                        } else {
+                        } elseif (!$isCaptured) {
                             Cardlink_Checkout\PaymentResponseProcessor::handlePreAuthCleanup($order_details);
                         }
                     }
@@ -254,7 +306,7 @@ class Cardlink_CheckoutResponseModuleFrontController extends ModuleFrontControll
 
 
                 try {
-                    if (array_key_exists(Cardlink_Checkout\ApiFields::ExtToken, $responseData)) {
+                    if ($isConfirmed && array_key_exists(Cardlink_Checkout\ApiFields::ExtToken, $responseData)) {
                         $stored_token = new Cardlink_Checkout\StoredToken();
                         $stored_token->active = true;
                         $stored_token->id_customer = $order_details->id_customer;

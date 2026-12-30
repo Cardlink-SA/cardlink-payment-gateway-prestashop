@@ -15,6 +15,26 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
     public $auth = false;
     public $guestAllowed = true;
 
+    /**
+     * Report that the payment could not be confirmed and stop. Not a success
+     * code, so that a gateway which retries gives us another chance to check.
+     *
+     * @param int $id_order
+     *
+     * @return void
+     */
+    private function replyUnconfirmed($id_order)
+    {
+        http_response_code(503);
+        echo json_encode([
+            'success' => false,
+            'status' => 'unconfirmed',
+            'message' => 'The payment could not be confirmed with the gateway',
+            'order_id' => (int) $id_order
+        ]);
+        exit;
+    }
+
     public function postProcess()
     {
         header('Content-Type: application/json; charset=utf-8');
@@ -174,6 +194,22 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                 exit;
             }
 
+            // Ask the gateway itself before treating anything as paid. Done
+            // before taking the cart lock, so that a slow gateway does not hold
+            // up the customer's return.
+            $isConfirmed = in_array(
+                $responseData[Cardlink_Checkout\ApiFields::Status],
+                [
+                    Cardlink_Checkout\Constants::TRANSACTION_STATUS_AUTHORIZED,
+                    Cardlink_Checkout\Constants::TRANSACTION_STATUS_CAPTURED,
+                ],
+                true
+            ) && Cardlink_Checkout\PaymentVerifier::isConfirmedByGateway(
+                $responseData,
+                $merchantId,
+                $sharedSecret
+            );
+
             // Serialise with the browser return and any concurrent confirmation
             // for this cart, so they cannot both pass the existence check below
             // and each create an order. Re-read the order inside the lock; the
@@ -291,6 +327,9 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     );
                     $total_amount = $paid['amount'];
                     $orderState = $paid['orderState'];
+                    if (!$isConfirmed && $paid['matches']) {
+                        $orderState = Cardlink_Checkout\PaymentVerifier::getUnverifiedOrderStateId();
+                    }
 
                     $paymentMethodName = Cardlink_Checkout\PaymentResponseProcessor::getPaymentMethodName(
                         $responseData,
@@ -337,7 +376,9 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                             'id_order' => $id_order,
                             'cardlink_order_id' => $cardlinkOrderId,
                             'cardlink_tx_id' => $responseData[Cardlink_Checkout\ApiFields::TransactionId] ?? null,
-                            'cardlink_pay_status' => $paymentStatus,
+                            'cardlink_pay_status' => $isConfirmed
+                                ? $paymentStatus
+                                : Cardlink_Checkout\Constants::TRANSACTION_STATUS_UNVERIFIED,
                             'cardlink_pay_method' => $payMethod,
                             'cardlink_pay_ref' => $responseData[Cardlink_Checkout\ApiFields::PaymentReferenceId] ?? null,
                             'order_amount' => $total_amount,
@@ -353,15 +394,20 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     }
 
                     // Handle payment record and invoice based on transaction type
-                    if ($isCaptured) {
+                    // Nothing is recorded as paid until the gateway confirms it.
+                    if ($isCaptured && $isConfirmed) {
                         Cardlink_Checkout\PaymentResponseProcessor::handleCapturedPaymentRecord(
                             $order,
                             $responseData,
                             $total_amount,
                             $paymentMethodName
                         );
-                    } else {
+                    } elseif (!$isCaptured) {
                         Cardlink_Checkout\PaymentResponseProcessor::handlePreAuthCleanup($order);
+                    }
+
+                    if (!$isConfirmed) {
+                        $this->replyUnconfirmed($id_order);
                     }
 
                     http_response_code(200);
@@ -444,6 +490,34 @@ class Cardlink_CheckoutBackgroundconfirmationModuleFrontController extends Modul
                     ]);
                     exit;
                 }
+            }
+
+            if ($id_order && $isSuccessful && !$isConfirmed) {
+                $this->replyUnconfirmed($id_order);
+            }
+
+            // The amount of an order still waiting for confirmation is checked
+            // before it is marked as paid.
+            if ($id_order && Cardlink_Checkout\PaymentVerifier::isAwaitingConfirmation($existingOrder)
+                && $isSuccessful) {
+                $settled = Cardlink_Checkout\PaymentVerifier::settleConfirmedOrder(
+                    $existingOrder,
+                    $responseData,
+                    (int) ($isCaptured
+                        ? Configuration::get(Cardlink_Checkout\Constants::CONFIG_ORDER_STATUS_CAPTURED, null, null, null, Configuration::get('PS_OS_PAYMENT'))
+                        : Configuration::get(Cardlink_Checkout\Constants::CONFIG_ORDER_STATUS_AUTHORIZED, null, null, null, Configuration::get('PS_CHECKOUT_STATE_AUTHORIZED'))),
+                    Cardlink_Checkout\PaymentResponseProcessor::getPaymentMethodName($responseData)
+                );
+
+                http_response_code(200);
+                echo json_encode([
+                    'success' => $settled,
+                    'status' => $settled ? 'processed' : 'ignored',
+                    'message' => $settled ? 'Order updated successfully' : 'Order was not changed',
+                    'order_id' => $id_order,
+                    'order_status' => $paymentStatus
+                ]);
+                exit;
             }
 
             // Store transaction data for existing order

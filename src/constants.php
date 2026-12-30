@@ -36,6 +36,7 @@ class Constants
     public const CONFIG_DESCRIPTION = 'CARDLINK_CHECKOUT_CONFIG_DESCRIPTION';
     public const CONFIG_ORDER_STATUS_CAPTURED = 'CARDLINK_CHECKOUT_ORDER_STATUS_CAPTURED';
     public const CONFIG_ORDER_STATUS_AUTHORIZED = 'CARDLINK_CHECKOUT_ORDER_STATUS_AUTHORIZED';
+    public const CONFIG_ORDER_STATUS_UNVERIFIED = 'CARDLINK_CHECKOUT_ORDER_STATUS_UNVERIFIED';
     public const CONFIG_BUSINESS_PARTNER = 'CARDLINK_CHECKOUT_CONFIG_BUSINESS_PARTNER';
     public const CONFIG_MERCHANT_ID = 'CARDLINK_CHECKOUT_CONFIG_MERCHANT_ID';
     public const CONFIG_SHARED_SECRET = 'CARDLINK_CHECKOUT_CONFIG_SHARED_SECRET';
@@ -113,6 +114,11 @@ class Constants
      * The transaction was successfully captured (sale finalized).
      */
     public const TRANSACTION_STATUS_CAPTURED = 'CAPTURED';
+
+    /**
+     * Local status only: the gateway has not confirmed the payment yet.
+     */
+    public const TRANSACTION_STATUS_UNVERIFIED = 'UNVERIFIED';
 
     /**
      * The transaction was canceled by the customer.

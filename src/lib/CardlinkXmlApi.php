@@ -958,6 +958,16 @@ class CardlinkXmlApi
             $data = $this->extractNodeData($responseNode, $xpath);
         }
 
+        // One order id can have several transactions, e.g. a refused attempt
+        // followed by a successful one. The fields above describe the first.
+        if ($expectedResponseType === 'StatusResponse' && $responseNodes->length > 1) {
+            $transactions = [];
+            foreach ($responseNodes as $transactionNode) {
+                $transactions[] = $this->extractNodeData($transactionNode, $xpath);
+            }
+            $data['transactions'] = $transactions;
+        }
+
         // Handle WalletResponse: extract walletData JSON from nested structure
         if ($expectedResponseType === 'WalletResponse') {
             // Case-insensitive lookup for walletData/value regardless of namespace

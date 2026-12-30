@@ -20,6 +20,7 @@ require_once(dirname(__FILE__) . '/apifields.php');
 require_once(dirname(__FILE__) . '/helpers/payment.php');
 require_once(dirname(__FILE__) . '/helpers/TransactionOperationHelper.php');
 require_once(dirname(__FILE__) . '/helpers/PaymentResponseProcessor.php');
+require_once(dirname(__FILE__) . '/helpers/PaymentVerifier.php');
 require_once(dirname(__FILE__) . '/helpers/GooglePayHelper.php');
 require_once(dirname(__FILE__) . '/helpers/ApplePayHelper.php');
 require_once(dirname(__FILE__) . '/models/Installments.php');
@@ -46,7 +47,7 @@ class Cardlink_Checkout extends PaymentModule
     {
         $this->name = Cardlink_Checkout\Constants::MODULE_NAME;
         $this->tab = 'payments_gateways';
-        $this->version = '1.3.5';
+        $this->version = '1.3.6';
         $this->author = 'Cardlink S.A.';
         $this->controllers = ['payment', 'validation', 'response', 'returnrelay', 'backgroundconfirmation', 'googlepayajax', 'googlepaywallet', 'googlepay3ds', 'applepayajax', 'applepaywallet', 'applepay3ds'];
         $this->currencies = true;
